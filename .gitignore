@@ -1,0 +1,23 @@
+# build output
+/target/
+
+# runtime data and local configuration
+/data/
+/.testenv/
+*.env
+*.local.toml
+*.local.yaml
+
+# keys and secrets
+/secrets/
+*.pem
+*.key
+*.enc
+id_*
+known_hosts
+
+# editors and OS
+.DS_Store
+.idea/
+.vscode/
+.claude/settings.local.json
