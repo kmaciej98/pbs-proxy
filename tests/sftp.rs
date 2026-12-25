@@ -190,6 +190,21 @@ async fn wrong_host_key_or_login_is_refused() -> Result<()> {
     Ok(())
 }
 
+/// Ports from `tests/docker/openssh/start.sh`.
+#[tokio::test]
+#[ignore = "needs compose.test.yaml"]
+async fn older_key_exchanges_work() -> Result<()> {
+    for port in 2201..=2204 {
+        let link = Link::new(19000 + port, &format!("sftp-openssh:{port}")).await?;
+        let client = Client::connect(&link.config()?).await;
+        client
+            .with_context(|| format!("port {port}"))?
+            .size(".")
+            .await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "needs compose.test.yaml"]
 async fn silent_server_fails_the_connection_attempt() -> Result<()> {

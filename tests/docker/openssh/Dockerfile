@@ -7,4 +7,5 @@ RUN apt-get update \
     && mkdir -p /run/sshd /srv/sftp/data \
     && chown proxytest /srv/sftp/data
 COPY sshd_config /etc/ssh/sshd_config
-CMD ["/usr/sbin/sshd", "-D", "-e"]
+COPY start.sh /start.sh
+CMD ["/bin/sh", "/start.sh"]

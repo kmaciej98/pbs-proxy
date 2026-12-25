@@ -17,6 +17,7 @@ use std::time::Duration;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use russh::ChannelMsg;
 use russh::client::{self, Handle};
+use russh::kex;
 use russh::keys::{
     Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, load_secret_key,
 };
@@ -34,6 +35,22 @@ const BLOCK_SIZE: usize = 32 * 1024;
 /// Requests in flight per transfer.
 const PIPELINE: usize = 32;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Key exchanges, best first. The later ones are for older servers and still
+/// considered secure. SHA-1 variants are left out, and so is DH group exchange,
+/// which fails with some servers that support the fixed groups just as well.
+const KEY_EXCHANGES: &[kex::Name] = &[
+    kex::MLKEM768X25519_SHA256,
+    kex::CURVE25519,
+    kex::CURVE25519_PRE_RFC_8731,
+    kex::ECDH_SHA2_NISTP256,
+    kex::ECDH_SHA2_NISTP384,
+    kex::ECDH_SHA2_NISTP521,
+    kex::DH_G16_SHA512,
+    kex::DH_G14_SHA256,
+    // Not algorithms: signature types for RSA keys, and the Terrapin fix.
+    kex::EXTENSION_SUPPORT_AS_CLIENT,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+];
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -145,6 +162,7 @@ impl Client {
         let mut ssh_config = client::Config::default();
         ssh_config.keepalive_interval = Some(KEEPALIVE_INTERVAL);
         ssh_config.preferred.key = host_key_algorithms(&config.host_keys);
+        ssh_config.preferred.kex = Cow::Borrowed(KEY_EXCHANGES);
 
         let refused = Arc::new(AtomicBool::new(false));
         let check = HostKeyCheck {
