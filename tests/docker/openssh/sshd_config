@@ -1,0 +1,12 @@
+HostKey /testenv/host_key
+AuthorizedKeysFile /testenv/client_key.pub
+StrictModes no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers proxytest
+UseDNS no
+Subsystem sftp internal-sftp
+ChrootDirectory /srv/sftp
+ForceCommand internal-sftp -d /data
+AllowTcpForwarding no
+X11Forwarding no

@@ -1,0 +1,525 @@
+//! SFTP client in which no operation can wait forever.
+//!
+//! Dropped packets do not close a TCP connection, so a dead server looks like
+//! silence. Every operation therefore has its own deadline. Once one is missed,
+//! the state of the connection is unknown: the socket is shut down, everything
+//! else waiting on it fails right away, and the caller has to reconnect.
+
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::net::Shutdown;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use futures_util::{StreamExt, TryStreamExt, stream};
+use russh::ChannelMsg;
+use russh::client::{self, Handle};
+use russh::keys::{
+    Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, load_secret_key,
+};
+use russh_sftp::client::RawSftpSession;
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::extensions;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tracing::{debug, warn};
+
+/// Payload of one read or write request. SFTP v3 servers must accept packets of
+/// 34000 bytes, so this works everywhere.
+const BLOCK_SIZE: usize = 32 * 1024;
+/// Requests in flight per transfer.
+const PIPELINE: usize = 32;
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub key_file: PathBuf,
+    /// Accepted host keys. Any other key is refused.
+    pub host_keys: Vec<PublicKey>,
+    /// Limit for the whole connection setup, including login.
+    pub connect_timeout: Duration,
+    /// Limit for a single SFTP request.
+    pub request_timeout: Duration,
+    /// Ignore server extensions and use plain SFTP v3 only.
+    pub plain: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("SFTP {op}: no response within {limit:?}")]
+    Timeout { op: &'static str, limit: Duration },
+    #[error("SFTP connection failed: {0}")]
+    Connect(#[from] std::io::Error),
+    #[error("SSH error: {0}")]
+    Ssh(#[from] russh::Error),
+    #[error("cannot load the SSH key: {0}")]
+    Key(#[from] russh::keys::Error),
+    #[error("no SSH host key configured")]
+    NoHostKey,
+    #[error("the SFTP server presented an unexpected host key")]
+    HostKey,
+    #[error("the SFTP server rejected the SSH key")]
+    Login,
+    #[error("the SSH server does not offer SFTP")]
+    NoSftp,
+    #[error("SFTP {op}: connection lost")]
+    Disconnected { op: &'static str },
+    #[error("SFTP {op}: {source}")]
+    Request { op: &'static str, source: SftpError },
+    #[error("{path}: expected {expected} bytes, the server has {actual}")]
+    Size {
+        path: String,
+        expected: u64,
+        actual: u64,
+    },
+    #[error("{path}: {size} bytes exceed the limit of {limit}")]
+    TooLarge { path: String, size: u64, limit: u64 },
+}
+
+impl Error {
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            Error::Request { source: SftpError::Status(status), .. }
+                if status.status_code == StatusCode::NoSuchFile
+        )
+    }
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Optional server features, detected after connecting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Features {
+    pub posix_rename: bool,
+    pub fsync: bool,
+    pub statvfs: bool,
+    pub limits: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Space {
+    pub total: u64,
+    pub available: u64,
+}
+
+pub struct Client {
+    sftp: RawSftpSession,
+    ssh: Handle<HostKeyCheck>,
+    socket: SocketGuard,
+    features: Features,
+    request_timeout: Duration,
+}
+
+impl Client {
+    /// Connects, checks the host key, logs in and starts SFTP.
+    pub async fn connect(config: &Config) -> Result<Self> {
+        let limit = config.connect_timeout;
+        // Dropping the unfinished future also drops its `SocketGuard`, which
+        // stops the SSH task running in the background.
+        timeout(limit, Self::connect_inner(config))
+            .await
+            .unwrap_or(Err(Error::Timeout {
+                op: "connect",
+                limit,
+            }))
+    }
+
+    async fn connect_inner(config: &Config) -> Result<Self> {
+        if config.host_keys.is_empty() {
+            return Err(Error::NoHostKey);
+        }
+        let key = Arc::new(load_secret_key(&config.key_file, None)?);
+
+        let tcp = TcpStream::connect((config.host.as_str(), config.port)).await?;
+        tcp.set_nodelay(true)?;
+        let socket = SocketGuard::new(&tcp)?;
+
+        let mut ssh_config = client::Config::default();
+        ssh_config.keepalive_interval = Some(KEEPALIVE_INTERVAL);
+        ssh_config.preferred.key = host_key_algorithms(&config.host_keys);
+
+        let refused = Arc::new(AtomicBool::new(false));
+        let check = HostKeyCheck {
+            accepted: config.host_keys.clone(),
+            refused: refused.clone(),
+        };
+        let mut ssh = client::connect_stream(Arc::new(ssh_config), tcp, check)
+            .await
+            .map_err(|err| match refused.load(Ordering::SeqCst) {
+                true => Error::HostKey,
+                false => Error::Ssh(err),
+            })?;
+
+        let hash = match key.algorithm() {
+            Algorithm::Rsa { .. } => ssh
+                .best_supported_rsa_hash()
+                .await?
+                .unwrap_or(Some(HashAlg::Sha256)),
+            _ => None,
+        };
+        let login = ssh
+            .authenticate_publickey(&config.user, PrivateKeyWithHashAlg::new(key, hash))
+            .await?;
+        if !login.success() {
+            return Err(Error::Login);
+        }
+
+        let mut channel = ssh.channel_open_session().await?;
+        channel.request_subsystem(true, "sftp").await?;
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => break,
+                Some(ChannelMsg::Failure) => return Err(Error::NoSftp),
+                Some(_) => {}
+                None => return Err(Error::Disconnected { op: "connect" }),
+            }
+        }
+
+        let sftp_config = russh_sftp::client::Config {
+            // Backstop only, the real limit is enforced in `request`.
+            request_timeout_secs: config.request_timeout.as_secs() + 5,
+            ..Default::default()
+        };
+        let sftp = RawSftpSession::new_with_config(channel.into_stream(), sftp_config);
+        let version = sftp
+            .init()
+            .await
+            .map_err(|source| Error::Request { op: "init", source })?;
+        debug!(version = version.version, extensions = ?version.extensions, "SFTP connected");
+
+        let has = |name: &str| !config.plain && version.extensions.contains_key(name);
+        let features = Features {
+            posix_rename: has(extensions::POSIX_RENAME),
+            fsync: has(extensions::FSYNC),
+            statvfs: has(extensions::STATVFS),
+            limits: has(extensions::LIMITS),
+        };
+        if !features.fsync {
+            warn!("the SFTP server cannot confirm that data reached its disk (no fsync)");
+        }
+
+        Ok(Self {
+            sftp,
+            ssh,
+            socket,
+            features,
+            request_timeout: config.request_timeout,
+        })
+    }
+
+    pub fn features(&self) -> Features {
+        self.features
+    }
+
+    /// False once the connection failed. It never recovers, connect again.
+    pub fn is_alive(&self) -> bool {
+        !self.socket.is_closed() && !self.ssh.is_closed()
+    }
+
+    /// Stores `data` as `path`.
+    ///
+    /// The data goes to `temp` first and is renamed after its size was checked,
+    /// so `path` is never incomplete. An existing file of the same size counts
+    /// as success, which is only valid for content-addressed files.
+    pub async fn put(&self, temp: &str, path: &str, data: &[u8]) -> Result<()> {
+        let result = self.put_inner(temp, path, data).await;
+        if result.is_err() && self.is_alive() {
+            // Best effort, the original error is what matters.
+            let _ = self.remove(temp).await;
+        }
+        result
+    }
+
+    async fn put_inner(&self, temp: &str, path: &str, data: &[u8]) -> Result<()> {
+        let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
+        let handle = self.open(temp, flags).await?;
+        let written = self.write_all(&handle, data).await;
+        let closed = self.close(handle).await;
+        written.and(closed)?;
+
+        let expected = data.len() as u64;
+        let actual = self.size(temp).await?;
+        if actual != expected {
+            return Err(Error::Size {
+                path: temp.to_string(),
+                expected,
+                actual,
+            });
+        }
+
+        let Err(err) = self.rename(temp, path).await else {
+            return Ok(());
+        };
+        // Plain SFTP v3 refuses to replace an existing file.
+        if self.is_alive() && self.size(path).await.ok() == Some(expected) {
+            return self.remove(temp).await;
+        }
+        Err(err)
+    }
+
+    /// Reads a whole file, refusing files larger than `limit`.
+    pub async fn get(&self, path: &str, limit: u64) -> Result<Vec<u8>> {
+        let handle = self.open(path, OpenFlags::READ).await?;
+        let data = self.read_all(&handle, path, limit).await;
+        let closed = self.close(handle).await;
+        let data = data?;
+        closed?;
+        Ok(data)
+    }
+
+    pub async fn size(&self, path: &str) -> Result<u64> {
+        let attrs = self.request("stat", self.sftp.stat(path)).await?.attrs;
+        Ok(attrs.size.unwrap_or(0))
+    }
+
+    pub async fn create_dir(&self, path: &str) -> Result<()> {
+        self.request("mkdir", self.sftp.mkdir(path, FileAttributes::empty()))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn remove_dir(&self, path: &str) -> Result<()> {
+        self.request("rmdir", self.sftp.rmdir(path)).await?;
+        Ok(())
+    }
+
+    pub async fn remove(&self, path: &str) -> Result<()> {
+        self.request("remove", self.sftp.remove(path)).await?;
+        Ok(())
+    }
+
+    /// Renames a file. Whether an existing target is replaced depends on the
+    /// server; see [`Features::posix_rename`].
+    pub async fn rename(&self, from: &str, to: &str) -> Result<()> {
+        if self.features.posix_rename {
+            self.request("rename", self.sftp.posix_rename(from, to))
+                .await?;
+        } else {
+            self.request("rename", self.sftp.rename(from, to)).await?;
+        }
+        Ok(())
+    }
+
+    /// Free space, or `None` if the server cannot tell.
+    pub async fn space(&self, path: &str) -> Result<Option<Space>> {
+        if !self.features.statvfs {
+            return Ok(None);
+        }
+        let stat = self.request("statvfs", self.sftp.statvfs(path)).await?;
+        Ok(Some(Space {
+            total: stat.blocks.saturating_mul(stat.fragment_size),
+            available: stat.blocks_avail.saturating_mul(stat.fragment_size),
+        }))
+    }
+
+    async fn open(&self, path: &str, flags: OpenFlags) -> Result<SftpHandle> {
+        let open = self.sftp.open(path, flags, FileAttributes::empty());
+        Ok(self.request("open", open).await?.handle)
+    }
+
+    async fn close(&self, handle: SftpHandle) -> Result<()> {
+        self.request("close", self.sftp.close(handle)).await?;
+        Ok(())
+    }
+
+    /// Writes and syncs. The deadline applies to each acknowledgement, so a slow
+    /// server is fine as long as it makes progress.
+    async fn write_all(&self, handle: &SftpHandle, data: &[u8]) -> Result<()> {
+        let mut pending = VecDeque::with_capacity(PIPELINE);
+        for (index, block) in data.chunks(BLOCK_SIZE).enumerate() {
+            if pending.len() == PIPELINE
+                && let Some(oldest) = pending.pop_front()
+            {
+                self.request("write", oldest).await?;
+            }
+            let offset = (index * BLOCK_SIZE) as u64;
+            let write = self.sftp.write_nowait(handle, offset, block);
+            pending.push_back(write.map_err(|err| self.failure("write", err))?);
+        }
+        for write in pending {
+            self.request("write", write).await?;
+        }
+        if self.features.fsync {
+            self.request("fsync", self.sftp.fsync(handle.clone()))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn read_all(&self, handle: &SftpHandle, path: &str, limit: u64) -> Result<Vec<u8>> {
+        let stat = self.request("stat", self.sftp.fstat(handle.clone()));
+        let size = stat.await?.attrs.size.unwrap_or(0);
+        if size > limit {
+            return Err(Error::TooLarge {
+                path: path.to_string(),
+                size,
+                limit,
+            });
+        }
+
+        let blocks = (0..size).step_by(BLOCK_SIZE).map(|offset| {
+            let len = (size - offset).min(BLOCK_SIZE as u64) as usize;
+            self.read_block(handle, path, offset, len)
+        });
+        stream::iter(blocks)
+            .buffered(PIPELINE)
+            .try_fold(
+                Vec::with_capacity(size as usize),
+                |mut data, block| async move {
+                    data.extend_from_slice(&block);
+                    Ok(data)
+                },
+            )
+            .await
+    }
+
+    /// Reads exactly `len` bytes; servers may return less per request.
+    async fn read_block(
+        &self,
+        handle: &SftpHandle,
+        path: &str,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        let mut block = Vec::with_capacity(len);
+        while block.len() < len {
+            let position = offset + block.len() as u64;
+            let missing = (len - block.len()) as u32;
+            let read = self.sftp.read(handle.clone(), position, missing);
+            let data = match self.request("read", read).await {
+                Ok(reply) => reply.data,
+                Err(Error::Request {
+                    source: SftpError::Status(status),
+                    ..
+                }) if status.status_code == StatusCode::Eof => Vec::new(),
+                Err(err) => return Err(err),
+            };
+            if data.is_empty() || data.len() > missing as usize {
+                return Err(Error::Size {
+                    path: path.to_string(),
+                    expected: offset + len as u64,
+                    actual: position + data.len() as u64,
+                });
+            }
+            block.extend_from_slice(&data);
+        }
+        Ok(block)
+    }
+
+    /// Runs one SFTP request with a deadline.
+    async fn request<T>(
+        &self,
+        op: &'static str,
+        request: impl Future<Output = Result<T, SftpError>>,
+    ) -> Result<T> {
+        let limit = self.request_timeout;
+        match timeout(limit, request).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(err)) => Err(self.failure(op, err)),
+            // Another request may have closed the connection in the meantime.
+            Err(_) if self.socket.is_closed() => Err(Error::Disconnected { op }),
+            Err(_) => {
+                self.socket.close();
+                Err(Error::Timeout { op, limit })
+            }
+        }
+    }
+
+    /// Classifies an error. A status reply means the connection still works,
+    /// anything else ends it.
+    fn failure(&self, op: &'static str, source: SftpError) -> Error {
+        match source {
+            SftpError::Status(_) | SftpError::Limited(_) => Error::Request { op, source },
+            _ => {
+                debug!(op, "SFTP connection failed: {source}");
+                self.socket.close();
+                Error::Disconnected { op }
+            }
+        }
+    }
+}
+
+struct HostKeyCheck {
+    accepted: Vec<PublicKey>,
+    refused: Arc<AtomicBool>,
+}
+
+impl client::Handler for HostKeyCheck {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let known = match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => self
+                .accepted
+                .iter()
+                .any(|accepted| accepted.key_data() == key.key_data()),
+            PublicKeyOrCertificate::Certificate(_) => false,
+        };
+        if !known {
+            self.refused.store(true, Ordering::SeqCst);
+        }
+        Ok(known)
+    }
+}
+
+/// Asks the server only for the types of host key we can check. Otherwise it
+/// may pick a type that is not configured and be refused for no good reason.
+fn host_key_algorithms(keys: &[PublicKey]) -> Cow<'static, [Algorithm]> {
+    let mut algorithms = Vec::new();
+    for key in keys {
+        match key.algorithm() {
+            Algorithm::Rsa { .. } => {
+                for hash in [HashAlg::Sha512, HashAlg::Sha256] {
+                    algorithms.push(Algorithm::Rsa { hash: Some(hash) });
+                }
+            }
+            other => algorithms.push(other),
+        }
+    }
+    Cow::Owned(algorithms)
+}
+
+/// Second handle to the TCP socket, used to stop the SSH task from outside.
+///
+/// That task may be blocked writing to a dead peer, which the kernel tolerates
+/// for many minutes. Shutting the socket down ends it immediately.
+struct SocketGuard {
+    socket: socket2::Socket,
+    closed: AtomicBool,
+}
+
+impl SocketGuard {
+    fn new(tcp: &TcpStream) -> std::io::Result<Self> {
+        Ok(Self {
+            socket: socket2::SockRef::from(tcp).try_clone()?,
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            let _ = self.socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        self.close();
+    }
+}

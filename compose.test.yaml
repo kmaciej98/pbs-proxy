@@ -1,0 +1,58 @@
+# Test environment, see scripts/test.sh. Not for production use.
+name: pbs-proxy-test
+
+services:
+  rust:
+    image: rust:1-slim-trixie
+    profiles: [tools]
+    working_dir: /src
+    environment:
+      CARGO_TARGET_DIR: /target
+      CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+    volumes:
+      - .:/src
+      - target:/target
+      - cargo:/usr/local/cargo/registry
+      - ./.testenv:/testenv:ro
+
+  sftp-openssh:
+    build: tests/docker/openssh
+    volumes:
+      - ./.testenv:/testenv:ro
+
+  sftp-sftpgo:
+    image: drakkan/sftpgo:v2.8-alpine
+    user: "0"
+    environment:
+      SFTPGO_LOADDATA_FROM: /testenv/sftpgo.json
+      SFTPGO_SFTPD__HOST_KEYS: /testenv/host_key
+      SFTPGO_LOG_LEVEL: warn
+    volumes:
+      - ./.testenv:/testenv:ro
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    command: ["-host=0.0.0.0"]
+
+  upgrade-server:
+    image: rust:1-slim-trixie
+    profiles: [client]
+    command: ["/target/debug/examples/h2_upgrade_server", "0.0.0.0:8007", "/tmp"]
+    init: true
+    volumes:
+      - target:/target:ro
+
+  pbs-client:
+    build: tests/docker/pbs-client
+    profiles: [client]
+
+# Build caches survive `down -v`; scripts/test.sh creates them.
+volumes:
+  target:
+    external: true
+    name: pbs-proxy-target
+  cargo:
+    external: true
+    name: pbs-proxy-cargo

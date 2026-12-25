@@ -1,0 +1,43 @@
+[package]
+name = "pbs-proxy"
+version = "0.0.0"
+edition = "2024"
+description = "Speaks the Proxmox Backup Server protocol and stores backups on any SFTP server"
+publish = false
+
+[dependencies]
+anyhow = "1"
+aws-lc-rs = "1"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+hyper = { version = "1.13", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+russh = { version = "0.67.1", default-features = false, features = [
+    "aws-lc-rs",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-ecdh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-rsa",
+] }
+russh-sftp = "4"
+socket2 = "0.6"
+thiserror = "2"
+tokio = { version = "1.55", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tracing = "0.1"
+
+[dev-dependencies]
+h2 = "0.4"
+hyper = { version = "1.13", features = ["client"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }
+
+# The build machine is small: skip debug info to save memory and disk space.
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
