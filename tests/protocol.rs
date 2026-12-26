@@ -35,6 +35,7 @@ const SIZE: u64 = FIXED_CHUNK_SIZE + 512;
 struct Proxy {
     address: SocketAddr,
     tls: Arc<ClientConfig>,
+    link: Link,
     _data: TempDir,
 }
 
@@ -69,6 +70,7 @@ impl Proxy {
         Ok(Self {
             address,
             tls: Arc::new(identity.client_config()?),
+            link,
             _data: data,
         })
     }
@@ -302,6 +304,11 @@ impl Session {
 
     async fn manifest(&self, time: i64, size: u64) -> Result<Value> {
         let digests = contents().map(|content| sha256(&content));
+        let checksum = hex::encode(sha256(&digests.concat()));
+        self.manifest_with(time, size, &checksum).await
+    }
+
+    async fn manifest_with(&self, time: i64, size: u64, checksum: &str) -> Result<Value> {
         let manifest = json!({
             "backup-type": "vm",
             "backup-id": "100",
@@ -309,7 +316,7 @@ impl Session {
             "files": [{
                 "filename": "disk.img.fidx",
                 "size": size,
-                "csum": hex::encode(sha256(&digests.concat())),
+                "csum": checksum,
             }],
         });
         let blob = blob(manifest.to_string().as_bytes());
@@ -582,7 +589,7 @@ async fn finished_backups_can_be_managed() -> Result<()> {
         anyhow::bail!("no restore session");
     };
     let message = delete(2).await?.unwrap_err();
-    ensure!(message.contains("is being restored"), "{message}");
+    ensure!(message.contains("is in use"), "{message}");
     ensure!(delete(9).await?.is_err());
     ensure!(delete(3).await? == Ok(Value::Null));
     ensure!(proxy.list().await?.len() == 4);
@@ -623,5 +630,155 @@ async fn finished_backups_can_be_managed() -> Result<()> {
         let path = format!("{path}{}", query(1));
         ensure!(proxy.admin("DELETE", &path, FORM, "").await?.is_err());
     }
+    Ok(())
+}
+
+/// Does what QEMU does. The official client never sends only the changed chunks
+/// of an image.
+#[tokio::test]
+#[ignore = "needs compose.test.yaml"]
+async fn images_continue_the_previous_backup() -> Result<()> {
+    let proxy = Proxy::start(24060).await?;
+    let session = proxy.backup("100", 1).await?;
+    ensure!(session.ok("GET", "previous_backup_time", "").await? == Value::Null);
+    let manifest = "previous?archive-name=index.json.blob";
+    ensure!(session.send("GET", manifest, "").await?.0 != StatusCode::OK);
+    drop(session);
+    proxy.full_backup(1).await?;
+
+    let old = contents().map(|content| sha256(&content));
+    let old_checksum = hex::encode(sha256(&old.concat()));
+    let create = |size: u64, checksum: &str| {
+        format!("fixed_index?archive-name=disk.img.fidx&size={size}&reuse-csum={checksum}")
+    };
+
+    // Another disk than the client remembers, and other sizes.
+    let zero = "00".repeat(32);
+    for (time, path) in [
+        (2, create(SIZE, &zero)),
+        (3, create(SIZE + 512, &old_checksum)),
+        (4, create(SIZE + FIXED_CHUNK_SIZE, &old_checksum)),
+        (
+            5,
+            create(SIZE, &old_checksum).replace("disk.img", "other.img"),
+        ),
+    ] {
+        let session = proxy.backup("100", time).await?;
+        let (status, _) = session.send("POST", &path, "").await?;
+        ensure!(status == StatusCode::BAD_REQUEST, "{path}: {status}");
+    }
+
+    // The first chunk was written to, the short one at the end was not.
+    let session = proxy.backup("100", 6).await?;
+    ensure!(session.ok("GET", "previous_backup_time", "").await? == 1);
+    let (status, _) = session.send("GET", manifest, "").await?;
+    ensure!(status == StatusCode::OK);
+    let index = "previous?archive-name=disk.img.fidx";
+    let (status, raw) = session.send("GET", index, "").await?;
+    ensure!(status == StatusCode::OK && raw[4096..] == old.concat());
+    let message = proxy
+        .admin(
+            "DELETE",
+            &format!("snapshots?{}", backup_query("100", 1)),
+            "",
+            "",
+        )
+        .await?
+        .unwrap_err();
+    ensure!(message.contains("is in use"), "{message}");
+
+    let wid = session.ok("POST", &create(SIZE, &old_checksum), "").await?;
+    let content = vec![3; FIXED_CHUNK_SIZE as usize];
+    let digest = sha256(&content);
+    let chunk = blob(&content);
+    let path = chunk_path(&wid, digest, content.len(), &chunk);
+    session.ok("POST", &path, chunk).await?;
+    let append = json!({
+        "wid": wid, "digest-list": [hex::encode(digest)], "offset-list": [0]
+    });
+    session.ok("PUT", "fixed_index", append.to_string()).await?;
+    let checksum = hex::encode(sha256(&[digest, old[1]].concat()));
+    let close = format!("fixed_close?wid={wid}&chunk-count=1&size={FIXED_CHUNK_SIZE}");
+    session
+        .ok("POST", &format!("{close}&csum={checksum}"), "")
+        .await?;
+    session.manifest_with(6, SIZE, &checksum).await?;
+    session.ok("POST", "finish", "").await?;
+
+    // Retention may remove the previous backup while the session is still open.
+    let delete = format!("snapshots?{}", backup_query("100", 1));
+    ensure!(proxy.admin("DELETE", &delete, "", "").await? == Ok(Value::Null));
+    let Ok(reader) = proxy
+        .session(READER_PROTOCOL, &backup_query("100", 6))
+        .await
+    else {
+        anyhow::bail!("no restore session");
+    };
+    let (_, raw) = reader
+        .send("GET", "download?file-name=disk.img.fidx", "")
+        .await?;
+    ensure!(raw[4096..] == [digest, old[1]].concat());
+    ensure!(raw[64..72] == SIZE.to_le_bytes());
+    drop(session);
+
+    // Nothing changed at all.
+    let session = proxy.backup("100", 7).await?;
+    let wid = session.ok("POST", &create(SIZE, &checksum), "").await?;
+    let close = format!("fixed_close?wid={wid}&chunk-count=0&size=0&csum={checksum}");
+    session.ok("POST", &close, "").await?;
+    session.manifest_with(7, SIZE, &checksum).await?;
+    session.ok("POST", "finish", "").await?;
+    drop(session);
+
+    // An index with another size or content: the client must not even see the
+    // manifest. It then makes a full backup.
+    let link = Link::new(24061, SERVERS[0]).await?;
+    let client = pbs_proxy::sftp::Client::connect(&link.config()?).await?;
+    let path = "protocol-24060/vm/100/1970-01-01T00:00:07Z/disk.img.fidx";
+    let mut other_size = client.get(path, 10_000).await?;
+    other_size[64] ^= 1;
+    client.write(path, &other_size).await?;
+    let session = proxy.backup("100", 8).await?;
+    let (status, message) = session.send("GET", manifest, "").await?;
+    let message = String::from_utf8_lossy(&message).to_string();
+    ensure!(
+        status != StatusCode::OK && message.contains("differs from the manifest"),
+        "{message}"
+    );
+    drop(session);
+    client.write(path, b"damaged").await?;
+    let session = proxy.backup("100", 8).await?;
+    let (status, message) = session.send("GET", manifest, "").await?;
+    let message = String::from_utf8_lossy(&message).to_string();
+    ensure!(
+        status != StatusCode::OK && message.contains("damaged"),
+        "{message}"
+    );
+    // A full backup still works.
+    let close = session.disk().await?;
+    session
+        .ok("POST", &format!("fixed_close?{close}"), "")
+        .await?;
+    session.manifest(8, SIZE).await?;
+    session.ok("POST", "finish", "").await?;
+    drop(session);
+
+    // The previous backup can be deleted once the running one has failed.
+    let session = proxy.backup("100", 9).await?;
+    let delete = format!("snapshots?{}", backup_query("100", 8));
+    ensure!(proxy.admin("DELETE", &delete, "", "").await?.is_err());
+    drop(session);
+    drop(proxy.backup("100", 9).await?);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ensure!(proxy.admin("DELETE", &delete, "", "").await? == Ok(Value::Null));
+
+    // An outage must not turn into a full backup.
+    let session = proxy.backup("100", 9).await?;
+    proxy.link.cut().await?;
+    let (status, _) = session.send("GET", manifest, "").await?;
+    ensure!(status != StatusCode::OK);
+    let path = format!("fixed_index?archive-name=disk.img.fidx&size={SIZE}");
+    let (status, _) = session.send("POST", &path, "").await?;
+    ensure!(status == StatusCode::BAD_REQUEST);
     Ok(())
 }

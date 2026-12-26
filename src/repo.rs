@@ -77,6 +77,23 @@ pub struct Repo {
     /// Held while the state of the repository is checked or changed. The value
     /// tells whether it has been opened since the start.
     opened: AsyncMutex<bool>,
+    in_use: Arc<Mutex<Vec<Snapshot>>>,
+}
+
+/// Keeps a backup from being deleted while it is read. There may be several for
+/// the same one.
+pub struct InUse {
+    pub snapshot: Snapshot,
+    all: Arc<Mutex<Vec<Snapshot>>>,
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(position) = all.iter().position(|other| *other == self.snapshot) {
+            all.swap_remove(position);
+        }
+    }
 }
 
 /// Permission to write one backup into a temporary directory. Leftovers are
@@ -103,7 +120,22 @@ impl Repo {
             status: Mutex::new(Status::Starting),
             active: Arc::default(),
             opened: AsyncMutex::new(false),
+            in_use: Arc::default(),
         }
+    }
+
+    pub fn use_backup(&self, snapshot: &Snapshot) -> InUse {
+        let mut all = self.in_use.lock().unwrap_or_else(PoisonError::into_inner);
+        all.push(snapshot.clone());
+        InUse {
+            snapshot: snapshot.clone(),
+            all: self.in_use.clone(),
+        }
+    }
+
+    pub fn is_in_use(&self, snapshot: &Snapshot) -> bool {
+        let all = self.in_use.lock().unwrap_or_else(PoisonError::into_inner);
+        all.contains(snapshot)
     }
 
     pub fn status(&self) -> Status {
@@ -423,9 +455,20 @@ impl Repo {
         Ok(opened)
     }
 
-    /// Prepares for a new backup.
-    pub async fn begin(&self) -> Result<Upload> {
+    /// Prepares for a new backup. Also returns the previous one of the group.
+    pub async fn begin(&self, snapshot: &Snapshot) -> Result<(Upload, Option<InUse>)> {
+        // As long as this is held, nothing gets deleted.
         let _opened = self.prepare().await?;
+        let group = snapshot.group.clone();
+        let entries = self.index.snapshots(Some(group.kind), Some(group.id));
+        let previous = entries.await?.pop().map(|entry| entry.snapshot);
+        if let Some(previous) = &previous {
+            ensure!(
+                previous.time < snapshot.time,
+                "{previous} is not older than this backup"
+            );
+        }
+        let previous = previous.map(|previous| self.use_backup(&previous));
         let client = self.pool.control().await?;
         if self.active.load(Ordering::SeqCst) == 0 {
             self.empty_tmp(&client).await?;
@@ -439,10 +482,11 @@ impl Repo {
         client.release();
 
         self.active.fetch_add(1, Ordering::SeqCst);
-        Ok(Upload {
+        let upload = Upload {
             dir,
             _active: ActiveGuard(self.active.clone()),
-        })
+        };
+        Ok((upload, previous))
     }
 
     /// Changes backups one after another, up to the first error. Do not cancel
@@ -476,6 +520,10 @@ impl Repo {
     ) -> Result<()> {
         let entry = self.index.snapshot(snapshot).await?;
         let entry = entry.with_context(|| format!("no such backup {snapshot}"))?;
+        ensure!(
+            !matches!(change, Change::Delete) || !self.is_in_use(snapshot),
+            "{snapshot} is in use by a running backup or restore"
+        );
         let state = match change {
             Change::Delete => State::Deleting,
             _ => State::Changing,

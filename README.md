@@ -6,10 +6,10 @@ backups on any SFTP server.
 > **Unofficial project.** Not affiliated with, endorsed by or supported by
 > Proxmox Server Solutions GmbH.
 
-> **Status: early development.** Full backups and restores of VMs and containers
-> work in tests, as do notes, protection and retention. Incremental backups,
-> restoring single files and freeing space do not work yet. Do not rely on it,
-> and keep your regular backups.
+> **Status: early development.** Full and incremental backups and restores of VMs
+> and containers work in tests, as do notes, protection and retention. Restoring
+> single files and freeing space do not work yet. Do not rely on it, and keep
+> your regular backups.
 
 ## Goals
 
@@ -60,6 +60,14 @@ unencrypted backups by default. What stays readable on the SFTP server are VM
 numbers, dates, sizes, file names and notes. **Without the key, nothing can be
 restored.**
 
+### Incremental backups
+
+Only data that the previous backup of the same machine does not have is sent.
+While a VM keeps running, Proxmox VE even knows what was written since the last
+backup and reads nothing else. After a restart of the VM, a failed backup or the
+deletion of the last one, it reads the whole disk once, but still sends only the
+changes. Each backup is complete: deleting older ones does not affect it.
+
 ### Deleting and retention
 
 Retention rules of Proxmox VE (*keep-last* and so on) are applied by the proxy,
@@ -100,4 +108,5 @@ scripts/test.sh
 ```
 
 It runs the unit tests, integration tests against two different SFTP servers
-with simulated outages, and backups with the official `proxmox-backup-client`.
+with simulated outages, and backups with the official `proxmox-backup-client` and
+with QEMU of Proxmox VE. The test images take about 2.5 GB.

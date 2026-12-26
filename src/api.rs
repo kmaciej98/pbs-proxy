@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -52,8 +52,6 @@ pub struct App {
     datastore: String,
     capacity: Option<u64>,
     busy: Mutex<HashSet<Group>>,
-    /// Backups being restored, once per session.
-    reading: Mutex<Vec<Snapshot>>,
 }
 
 /// Keeps other backups of the same group out.
@@ -70,21 +68,6 @@ impl Drop for GroupLock {
     }
 }
 
-/// Keeps a backup from being deleted.
-pub struct ReadGuard {
-    app: Arc<App>,
-    snapshot: Snapshot,
-}
-
-impl Drop for ReadGuard {
-    fn drop(&mut self) {
-        let mut reading = self.app.reading();
-        if let Some(position) = reading.iter().position(|other| *other == self.snapshot) {
-            reading.swap_remove(position);
-        }
-    }
-}
-
 impl App {
     pub fn new(config: &Config, auth: Auth) -> Result<Arc<Self>> {
         let index = Index::open(&config.data_dir.join("index.db"))?;
@@ -98,7 +81,6 @@ impl App {
             datastore: config.datastore.clone(),
             capacity: config.capacity_bytes,
             busy: Mutex::default(),
-            reading: Mutex::default(),
         }))
     }
 
@@ -112,18 +94,6 @@ impl App {
             app: self.clone(),
             group: group.clone(),
         })
-    }
-
-    pub fn guard_reading(self: &Arc<Self>, snapshot: &Snapshot) -> ReadGuard {
-        self.reading().push(snapshot.clone());
-        ReadGuard {
-            app: self.clone(),
-            snapshot: snapshot.clone(),
-        }
-    }
-
-    fn reading(&self) -> MutexGuard<'_, Vec<Snapshot>> {
-        self.reading.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply, Infallible> {
@@ -349,9 +319,6 @@ impl App {
         if entry.protected {
             return Err(anyhow!("{snapshot} is protected").into());
         }
-        if self.reading().contains(&snapshot) {
-            return Err(anyhow!("{snapshot} is being restored").into());
-        }
         self.run_change(vec![snapshot.clone()], Change::Delete)
             .await?;
         info!("{snapshot}: deleted");
@@ -372,11 +339,8 @@ impl App {
             .map(|entry| (entry.snapshot.time, entry.protected))
             .collect();
         let mut kept = prune::select(&backups, &keep, now(), &TimeZone::system())?;
-        {
-            let reading = self.reading();
-            for (entry, keep) in entries.iter().zip(&mut kept) {
-                *keep |= reading.contains(&entry.snapshot);
-            }
+        for (entry, keep) in entries.iter().zip(&mut kept) {
+            *keep |= self.repo.is_in_use(&entry.snapshot);
         }
 
         let expired: Vec<Snapshot> = entries

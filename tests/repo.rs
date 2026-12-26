@@ -94,9 +94,14 @@ async fn count(index: &Index) -> Result<usize> {
     Ok(index.snapshots(None, None).await?.len())
 }
 
+/// Starts a backup that is newer than all others.
+async fn begin(repo: &Repo) -> Result<Upload> {
+    Ok(repo.begin(&entry(100).snapshot).await?.0)
+}
+
 /// Publishes a backup with a real manifest and returns its directory.
 async fn publish_complete(setup: &Setup, repo: &Repo, time: i64) -> Result<String> {
-    let upload = repo.begin().await?;
+    let upload = begin(repo).await?;
     repo.store_file(&upload, "disk.img.fidx", b"index").await?;
     let manifest = encode_blob(MANIFEST);
     repo.store_file(&upload, "index.json.blob", &manifest)
@@ -135,7 +140,7 @@ async fn keeps_backups_across_restarts() -> Result<()> {
         let (digest, data) = chunk(b"some data");
         for time in 1..=2 {
             let (repo, index) = setup.open(setup.data.path())?;
-            let upload = repo.begin().await?;
+            let upload = begin(&repo).await?;
             repo.store_chunk(&digest, &data).await?;
             ensure!(index.has_chunk(digest).await?);
             publish(&repo, &upload, time).await?;
@@ -160,7 +165,7 @@ async fn existing_chunks_are_kept_only_if_intact() -> Result<()> {
     for (number, variant) in (0..).zip(VARIANTS) {
         let setup = Setup::new(22010 + number, variant).await?;
         let (repo, index) = setup.open(setup.data.path())?;
-        let _upload = repo.begin().await?;
+        let _upload = begin(&repo).await?;
         let (digest, data) = chunk(b"some data");
         repo.store_chunk(&digest, &data).await?;
 
@@ -192,21 +197,21 @@ async fn unfinished_backups_are_removed() -> Result<()> {
     let client = setup.client().await?;
     {
         let (repo, _) = setup.open(setup.data.path())?;
-        let first = repo.begin().await?;
+        let first = begin(&repo).await?;
         repo.store_file(&first, "disk.img.fidx", b"data").await?;
         // Another backup must not clean up behind the first one.
-        let second = repo.begin().await?;
+        let second = begin(&repo).await?;
         ensure!(client.list(&tmp).await?.len() == 2);
         publish(&repo, &first, 1).await?;
         repo.discard(&second).await;
         ensure!(client.list(&tmp).await?.is_empty());
 
         // As if the proxy had been killed.
-        let third = repo.begin().await?;
+        let third = begin(&repo).await?;
         repo.store_file(&third, "disk.img.fidx", b"data").await?;
     }
     let (repo, index) = setup.open(setup.data.path())?;
-    let upload = repo.begin().await?;
+    let upload = begin(&repo).await?;
     ensure!(client.list(&tmp).await?.len() == 1);
     ensure!(count(&index).await? == 1);
     drop(upload);
@@ -219,7 +224,7 @@ async fn unfinished_backups_are_removed() -> Result<()> {
 async fn interrupted_finish_is_resolved() -> Result<()> {
     let setup = Setup::new(22030, VARIANTS[0]).await?;
     let (repo, index) = setup.open(setup.data.path())?;
-    let upload = repo.begin().await?;
+    let upload = begin(&repo).await?;
     publish(&repo, &upload, 1).await?;
     drop(upload);
 
@@ -241,7 +246,7 @@ async fn interrupted_finish_is_resolved() -> Result<()> {
     }
     ensure!(count(&index).await? == 1);
 
-    let _upload = repo.begin().await?;
+    let _upload = begin(&repo).await?;
     let times: Vec<i64> = index
         .snapshots(None, None)
         .await?
@@ -308,7 +313,7 @@ async fn finished_backups_can_be_changed() -> Result<()> {
         ensure!(notes(&index, 2).await?.is_empty());
         let message = error(repo.change(&snapshot, &Change::Delete).await);
         ensure!(message.contains("no such backup"), "{message}");
-        drop(repo.begin().await?);
+        drop(begin(&repo).await?);
     }
     Ok(())
 }
@@ -362,7 +367,7 @@ async fn interrupted_changes(setup: Setup) -> Result<()> {
         .await?;
     set_state(7, State::Deleting).await?;
 
-    drop(repo.begin().await?);
+    drop(begin(&repo).await?);
     ensure!(repo.status() == Status::Online);
     let unsettled = index.unsettled().await?;
     ensure!(unsettled.len() == 1 && unsettled[0].0.snapshot == entry(7).snapshot);
@@ -400,25 +405,25 @@ async fn interrupted_changes(setup: Setup) -> Result<()> {
 async fn only_one_installation_may_write() -> Result<()> {
     let setup = Setup::new(22040, VARIANTS[0]).await?;
     let (repo, _) = setup.open(setup.data.path())?;
-    drop(repo.begin().await?);
+    drop(begin(&repo).await?);
 
     // The lock file was created but the connection broke before its content.
     let lock = format!("{}/.proxy/lock", setup.path);
     setup.client().await?.write(&lock, b"").await?;
     let (repo, _) = setup.open(setup.data.path())?;
-    drop(repo.begin().await?);
+    drop(begin(&repo).await?);
 
     // Another installation, or this one after losing its data directory.
     let other = TempDir::new()?;
-    let message = error(setup.open(other.path())?.0.begin().await);
+    let message = error(begin(&setup.open(other.path())?.0).await);
     ensure!(message.contains("local index knows nothing"), "{message}");
 
     setup.client().await?.write(&lock, b"someone else").await?;
-    let message = error(repo.begin().await);
+    let message = error(begin(&repo).await);
     ensure!(message.contains("another installation"), "{message}");
     ensure!(matches!(repo.status(), Status::Blocked(_)));
     // The same after a restart.
-    let message = error(setup.open(setup.data.path())?.0.begin().await);
+    let message = error(begin(&setup.open(setup.data.path())?.0).await);
     ensure!(message.contains("another installation"), "{message}");
     Ok(())
 }
@@ -431,23 +436,23 @@ async fn older_copies_are_detected() -> Result<()> {
         let marker = format!("{}/.proxy/repo.json", setup.path);
         let client = setup.client().await?;
         let (repo, index) = setup.open(setup.data.path())?;
-        drop(repo.begin().await?);
+        drop(begin(&repo).await?);
         let old = client.get(&marker, 4096).await?;
-        drop(repo.begin().await?);
+        drop(begin(&repo).await?);
         let new = client.get(&marker, 4096).await?;
 
         client.write(&marker, &old).await?;
-        let message = error(repo.begin().await);
+        let message = error(begin(&repo).await);
         ensure!(message.contains("do not match"), "{message}");
 
         // The interruption of `change_epoch` that only plain SFTP allows.
         client.remove(&marker).await?;
         client.write(&format!("{marker}.new"), &new).await?;
-        drop(repo.begin().await?);
+        drop(begin(&repo).await?);
 
         // An epoch that arrived although the reply was lost, in the middle of
         // a backup.
-        let upload = repo.begin().await?;
+        let upload = begin(&repo).await?;
         let known = index.marker().await?.expect("marker");
         let mut remote: serde_json::Value =
             serde_json::from_slice(&client.get(&marker, 4096).await?)?;
@@ -461,11 +466,11 @@ async fn older_copies_are_detected() -> Result<()> {
             .await?;
         publish(&repo, &upload, 1).await?;
         drop(upload);
-        drop(repo.begin().await?);
+        drop(begin(&repo).await?);
 
         client.remove(&marker).await?;
         let _ = client.remove(&format!("{marker}.new")).await;
-        let message = error(repo.begin().await);
+        let message = error(begin(&repo).await);
         ensure!(message.contains("repo.json is missing"), "{message}");
     }
     Ok(())
@@ -476,7 +481,7 @@ async fn older_copies_are_detected() -> Result<()> {
 async fn one_lost_connection_is_no_failure() -> Result<()> {
     let setup = Setup::new(22060, VARIANTS[0]).await?;
     let (repo, _) = setup.open(setup.data.path())?;
-    let _upload = repo.begin().await?;
+    let _upload = begin(&repo).await?;
     let (digest, data) = chunk(&vec![7; 4 * 1024 * 1024]);
     setup
         .link
@@ -499,7 +504,7 @@ async fn one_lost_connection_is_no_failure() -> Result<()> {
 async fn silence_ends_every_operation() -> Result<()> {
     let setup = Setup::new(22070, VARIANTS[0]).await?;
     let (repo, index) = setup.open(setup.data.path())?;
-    let upload = repo.begin().await?;
+    let upload = begin(&repo).await?;
     let (digest, data) = chunk(b"some data");
     setup.link.silence().await?;
 
@@ -514,10 +519,10 @@ async fn silence_ends_every_operation() -> Result<()> {
     ensure!(count(&index).await? == 0);
     drop(upload);
 
-    ensure!(repo.begin().await.is_err());
+    ensure!(begin(&repo).await.is_err());
     // From now on the outage is known.
     let start = Instant::now();
-    ensure!(repo.begin().await.is_err());
+    ensure!(begin(&repo).await.is_err());
     ensure!(start.elapsed() < Duration::from_millis(100));
     Ok(())
 }

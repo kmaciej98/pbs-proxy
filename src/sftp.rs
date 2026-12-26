@@ -110,6 +110,14 @@ impl Error {
         matches!(self, Error::Disconnected { .. })
     }
 
+    /// The server is away, rather than refusing something.
+    pub fn is_outage(&self) -> bool {
+        matches!(
+            self,
+            Error::Timeout { .. } | Error::Connect(_) | Error::Ssh(_) | Error::Disconnected { .. }
+        )
+    }
+
     pub fn is_not_found(&self) -> bool {
         matches!(
             self,

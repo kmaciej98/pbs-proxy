@@ -14,12 +14,16 @@ fail() {
     exit 1
 }
 
-# Runs a command in the client container, connected to the proxy "$target".
-client() {
+# run_in <service> <command>: runs it connected to the proxy "$target".
+run_in() {
     $compose exec -T \
         -e PBS_REPOSITORY="$user@proxy-$target:backup" \
         -e PBS_FINGERPRINT="$fingerprint" \
-        pbs-client "$@"
+        "$@"
+}
+
+client() {
+    run_in pbs-client "$@"
 }
 
 use() {
@@ -355,6 +359,46 @@ wait "$first" || fail "VM"
 wait "$second" || fail "container"
 restore "$(snapshots 110)" --keyfile "$key"
 restore_container "$(snapshots 210)" root.pxar
+
+echo "-- 2: only changes are sent"
+# sent <archive> <limit>: checks how many MiB of it were sent.
+sent() {
+    cat .testenv/output
+    size=$(sed -n "s/^$1: had to backup .*(compressed \(.*\)) in .*/\1/p" .testenv/output)
+    case $size in
+        *" KiB") ;;
+        *" MiB") [ "${size%%[. ]*}" -le "$2" ] || fail "$1: sent too much" ;;
+        *) fail "$1: size unknown" ;;
+    esac
+}
+# Two chunks in the middle and the short one at the end.
+client sh -ec "
+    head -c 4096 /dev/urandom | dd of=$image bs=1M seek=10 conv=notrunc status=none
+    head -c 4096 /dev/urandom | dd of=$image bs=1M seek=100 conv=notrunc status=none
+    head -c 512 /dev/urandom | dd of=$image bs=512 seek=573440 conv=notrunc status=none
+"
+backup 110 --keyfile "$key" > .testenv/output 2>&1 || fail "second backup"
+sent drive-scsi0.img 9
+restore "$(snapshots 110 | tail -1)" --keyfile "$key"
+container 211 --keyfile "$key" --change-detection-mode metadata
+client sh -c "echo changed > /tmp/root/changed; date > /tmp/root/hostname"
+container 210 --keyfile "$key" > .testenv/output 2>&1 || fail "second container backup"
+sent root.pxar 24
+container 211 --keyfile "$key" --change-detection-mode metadata > .testenv/output 2>&1 ||
+    fail "second container backup with metadata"
+grep "from previous snapshot for unchanged files" .testenv/output || fail "read all files again"
+sent root.ppxar 24
+# They must not depend on the backups before them.
+for group in vm/110 ct/210 ct/211; do
+    client proxmox-backup-client prune "$group" --keep-last 1
+    [ "$(count "${group#*/}")" = 1 ] || fail "retention"
+done
+restore "$(snapshots 110)" --keyfile "$key"
+restore_container "$(snapshots 210)" root.pxar
+restore_container "$(snapshots 211)" root.pxar
+
+echo "-- 2: QEMU sends only what the VM has written"
+run_in qemu backup.py 130 || fail "QEMU"
 
 echo "-- 5: the proxy is killed during a backup"
 checksum=$(client sha256sum "$image" | cut -d' ' -f1)

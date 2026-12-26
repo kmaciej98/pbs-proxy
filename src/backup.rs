@@ -23,32 +23,42 @@ use crate::api::{App, GroupLock};
 use crate::auth::now;
 use crate::format::{
     Blob, Digest, DynamicIndex, FIXED_CHUNK_SIZE, FixedIndex, MANIFEST_NAME, MAX_CHUNK_SIZE,
-    MAX_ENCODED_SIZE, MAX_IMAGE_SIZE, Manifest, UNENCRYPTED_ERROR, check_chunk, is_never_encrypted,
-    parse_digest, sha256,
+    MAX_ENCODED_SIZE, MAX_IMAGE_SIZE, MAX_INDEX_SIZE, Manifest, ManifestFile, UNENCRYPTED_ERROR,
+    check_chunk, check_index, image_size, index_chunks, is_never_encrypted, parse_digest, sha256,
 };
 use crate::http::{
-    ApiError, ApiResult, Params, discard_body, number, param, query_params, read_body, reply_data,
+    ApiError, ApiResult, Params, discard_body, number, param, query_params, read_body,
+    reply_binary, reply_data,
 };
 use crate::index::Entry;
-use crate::repo::Upload;
+use crate::repo::{InUse, Upload};
 use crate::server::Reply;
+use crate::sftp;
 use crate::snapshot::{Snapshot, check_file_name};
 
 /// Clients send some 100 chunks at a time, which takes about 10 KiB.
 const MAX_APPEND_BODY: usize = 256 * 1024;
 const MAX_WRITERS: usize = 64;
+/// Chunks to look up at once, so that other queries get their turn.
+const LOOKUP_BATCH: usize = 10_000;
 /// How long a client may take to notice that its backup failed.
 const FAILED_SESSION_GRACE: Duration = Duration::from_secs(10);
 
 /// How long to wait for the rest of a request that failed already. Shorter than
 /// the grace period, so that the reply still arrives.
 const REJECTED_BODY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a new backup waits for another one of the same group to end.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct Backup {
     app: Arc<App>,
     snapshot: Snapshot,
     upload: Upload,
-    _lock: GroupLock,
+    /// The backup that this one continues.
+    previous: Option<Snapshot>,
+    /// Given up as soon as the backup is finished. The client may then delete
+    /// the previous one before it closes the session.
+    locks: Mutex<Option<(GroupLock, Option<InUse>)>>,
     started: Instant,
     content: Mutex<Content>,
     /// The first error. It never goes away again.
@@ -70,9 +80,11 @@ enum Stage {
 struct Content {
     writers: HashMap<u64, Writer>,
     last_writer: u64,
-    /// Size of the content of the uploaded chunks, except for those of the
-    /// usual size.
+    /// Size of the content of chunks that were uploaded or belong to the
+    /// previous backup, except for those of the usual size.
     chunk_sizes: HashMap<Digest, u64>,
+    /// Indexes of the previous backup whose chunks were looked up.
+    checked_indexes: HashSet<String>,
     /// Names of files that are complete or being written.
     names: HashSet<String>,
     files: HashMap<String, StoredFile>,
@@ -97,25 +109,29 @@ impl Backup {
     pub async fn start(app: Arc<App>, params: &Params) -> Result<Arc<Self>, ApiError> {
         let snapshot = Snapshot::from_params(params)?;
         let group = &snapshot.group;
-        let lock = app
-            .lock_group(group)
-            .ok_or_else(|| anyhow!("another backup of {group} is running"))?;
-        let previous = app
-            .index
-            .snapshots(Some(group.kind.clone()), Some(group.id.clone()))
-            .await?;
-        if let Some(last) = previous.last()
-            && last.snapshot.time >= snapshot.time
-        {
-            return Err(anyhow!("{} is not older than this backup", last.snapshot).into());
+        // One that has just failed may still be cleaning up.
+        let waiting = Instant::now();
+        let lock = loop {
+            match app.lock_group(group) {
+                Some(lock) => break lock,
+                None if waiting.elapsed() < LOCK_TIMEOUT => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                None => return Err(anyhow!("another backup of {group} is running").into()),
+            }
+        };
+        let (upload, in_use) = app.repo.begin(&snapshot).await?;
+        let previous = in_use.as_ref().map(|in_use| in_use.snapshot.clone());
+        match &previous {
+            Some(previous) => info!("{snapshot}: backup started, the previous one is {previous}"),
+            None => info!("{snapshot}: first backup started"),
         }
-        let upload = app.repo.begin().await?;
-        info!("{snapshot}: backup started");
         Ok(Arc::new(Self {
             app,
             snapshot,
             upload,
-            _lock: lock,
+            previous,
+            locks: Mutex::new(Some((lock, in_use))),
             started: Instant::now(),
             content: Mutex::default(),
             failure: watch::Sender::new(None),
@@ -161,8 +177,12 @@ impl Backup {
             Ok(reply) => return Ok(reply),
             Err(err) => err,
         };
-        if req.method() != Method::GET {
-            self.fail(&err.message);
+        match *req.method() {
+            // QEMU asks for the previous backup without knowing if there is one.
+            Method::GET if self.previous.is_none() => {}
+            // Clients then do without it. An outage has already ended the backup.
+            Method::GET => warn!("{}: {}", self.snapshot, err.message),
+            _ => self.fail(&err.message),
         }
         // A reply before the end of the request resets the stream, and clients
         // still sending then report the reset instead of our message.
@@ -174,7 +194,9 @@ impl Backup {
         let params = query_params(req);
         match (req.method(), req.uri().path()) {
             (&Method::POST, "/blob") => self.blob(&params, body).await,
-            (&Method::POST, "/fixed_index") => Ok(reply_data(self.create_image(&params)?.into())),
+            (&Method::POST, "/fixed_index") => {
+                Ok(reply_data(self.create_image(&params).await?.into()))
+            }
             (&Method::POST, "/dynamic_index") => {
                 Ok(reply_data(self.create_archive(&params)?.into()))
             }
@@ -191,15 +213,109 @@ impl Backup {
                 finish.await.context("finish")??;
                 Ok(reply_data(Value::Null))
             }
-            // Clients then make a full backup.
-            (&Method::GET, "/previous_backup_time") => Ok(reply_data(Value::Null)),
-            (&Method::GET, "/previous") => Err(ApiError::not_found(
-                "incremental backups are not supported yet",
-            )),
+            (&Method::GET, "/previous_backup_time") => {
+                let time = self.previous.as_ref().map(|previous| previous.time);
+                Ok(reply_data(json!(time)))
+            }
+            (&Method::GET, "/previous") => self.download_previous(&params).await,
             (method, path) => Err(ApiError::not_found(format!(
                 "{method} {path} is not supported"
             ))),
         }
+    }
+
+    /// Hands out a file of the previous backup. Clients do not upload chunks that
+    /// they find there.
+    async fn download_previous(&self, params: &Params) -> ApiResult {
+        let name = param(params, "archive-name")?;
+        check_file_name(name)?;
+        if !name.ends_with(".blob") {
+            return Ok(reply_binary(self.previous_index(name).await?));
+        }
+        let data = self.load_previous(name, MAX_ENCODED_SIZE as u64).await?;
+        if name == MANIFEST_NAME {
+            // QEMU decides after this whether to send only what was written
+            // since. If an index then turned out to be unusable, the backup
+            // would fail. Without a manifest it reads the whole disk.
+            for file in Manifest::parse(&data)?.0.files {
+                if !file.filename.ends_with(".blob") {
+                    self.previous_index(&file.filename).await?;
+                }
+            }
+        }
+        Ok(reply_binary(data))
+    }
+
+    /// Reads an index of the previous backup and takes note of its chunks.
+    async fn previous_index(&self, name: &str) -> Result<Vec<u8>> {
+        check_file_name(name)?;
+        let raw = self.load_previous(name, MAX_INDEX_SIZE).await?;
+        // Hashing takes a while, keep it off the async threads.
+        let checked = tokio::task::spawn_blocking({
+            let name = name.to_string();
+            move || check_index(&name, &raw).map(|()| raw)
+        });
+        let raw = checked
+            .await
+            .context("checking an index")?
+            .with_context(|| format!("previous {name} is damaged"))?;
+        // This takes seconds per TiB, and QEMU needs each index three times.
+        if self.content().checked_indexes.contains(name) {
+            return Ok(raw);
+        }
+
+        // The size of an image is not covered by the checksum in the index.
+        let size: u64 = index_chunks(&raw).map(|(_, size)| size).sum();
+        let file = self.previous_file(name).await?;
+        ensure!(
+            file.size == size && file.csum == hex::encode(&raw[32..64]),
+            "previous {name} is damaged: it differs from the manifest"
+        );
+        let mut chunks = index_chunks(&raw);
+        loop {
+            let batch: Vec<_> = chunks.by_ref().take(LOOKUP_BATCH).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let digests = batch.iter().map(|(digest, _)| *digest).collect();
+            if let Some(digest) = self.app.index.missing_chunk(digests).await? {
+                bail!("previous {name} lacks chunk {}", hex::encode(digest));
+            }
+            let unusual = batch
+                .into_iter()
+                .filter(|(_, size)| *size != FIXED_CHUNK_SIZE);
+            self.content().chunk_sizes.extend(unusual);
+        }
+        drop(chunks);
+        self.content().checked_indexes.insert(name.to_string());
+        Ok(raw)
+    }
+
+    fn previous(&self) -> Result<&Snapshot> {
+        self.previous.as_ref().context("no previous backup")
+    }
+
+    /// What the manifest of the previous backup says about a file.
+    async fn previous_file(&self, name: &str) -> Result<ManifestFile> {
+        let entry = self.app.index.snapshot(self.previous()?).await?;
+        let manifest: Manifest = serde_json::from_slice(&entry.context("deleted")?.manifest)?;
+        let mut files = manifest.files.into_iter();
+        files
+            .find(|file| file.filename == name)
+            .with_context(|| format!("the previous backup has no {name}"))
+    }
+
+    async fn load_previous(&self, name: &str, limit: u64) -> Result<Vec<u8>> {
+        let result = self.app.repo.load_file(self.previous()?, name, limit).await;
+        // Clients would go on without the previous backup, only to fail later.
+        if let Err(err) = &result
+            && err
+                .downcast_ref::<sftp::Error>()
+                .is_some_and(sftp::Error::is_outage)
+        {
+            self.fail(&format!("{err:#}"));
+        }
+        result
     }
 
     async fn blob(&self, params: &Params, body: &mut Incoming) -> ApiResult {
@@ -281,19 +397,22 @@ impl Backup {
         Ok((memory, data))
     }
 
-    fn create_image(&self, params: &Params) -> Result<u64> {
+    async fn create_image(&self, params: &Params) -> Result<u64> {
         let name = param(params, "archive-name")?;
         check_file_name(name)?;
         ensure!(name.ends_with(".fidx"), "{name:?} is not a disk image");
-        ensure!(
-            !params.contains_key("reuse-csum"),
-            "incremental backups are not supported yet"
-        );
         let size = match params.contains_key("size") {
             true => Some(number(params, "size")?),
             false => None,
         };
-        let writer = ImageWriter::new(name, size)?;
+        let writer = match params.get("reuse-csum") {
+            Some(checksum) => {
+                let size = size.context("incremental backups need the size")?;
+                let raw = self.previous_index(name).await?;
+                ImageWriter::from_previous(name, size, raw, parse_digest(checksum)?)?
+            }
+            None => ImageWriter::new(name, size)?,
+        };
         self.add_writer(name, Writer::Image(writer))
     }
 
@@ -357,7 +476,7 @@ impl Backup {
             Writer::Image(writer) => (writer.name.clone(), writer.close(count, size)),
             Writer::Archive(writer) => (writer.name.clone(), writer.close(count, size)),
         };
-        let (index, real_checksum) = closed.with_context(|| format!("closing {name}"))?;
+        let (index, real_checksum, size) = closed.with_context(|| format!("closing {name}"))?;
         if real_checksum != checksum {
             return Err(anyhow!("{name}: wrong checksum").into());
         }
@@ -392,6 +511,8 @@ impl Backup {
         repo.store_file(&self.upload, MANIFEST_NAME, &raw).await?;
         repo.publish(&self.upload, entry).await?;
         *stage = Stage::Finished;
+        let locks = self.locks.lock();
+        drop(locks.unwrap_or_else(PoisonError::into_inner).take());
         info!(
             "{}: backup finished in {} s, received {} MiB, stored {} MiB",
             self.snapshot,
@@ -513,12 +634,13 @@ impl ArchiveWriter {
             .with_context(|| name.clone())
     }
 
-    /// Returns the index file and its checksum.
-    fn close(self, count: u64, size: u64) -> Result<(Vec<u8>, Digest)> {
+    /// Returns the index file, its checksum and the size of the content.
+    fn close(self, count: u64, size: u64) -> Result<(Vec<u8>, Digest, u64)> {
         ensure!(self.count == count, "got {} chunks", self.count);
         ensure!(self.end == size, "got {} bytes", self.end);
         ensure!(size > 0, "the archive is empty");
-        Ok(self.index.finish(random_uuid()?, now()))
+        let (index, checksum) = self.index.finish(random_uuid()?, now());
+        Ok((index, checksum, size))
     }
 }
 
@@ -535,6 +657,8 @@ struct ImageWriter {
     end: u64,
     /// End of the only chunk that may be smaller than the others.
     short_end: Option<u64>,
+    /// Whether this started with the content of the previous backup.
+    is_incremental: bool,
 }
 
 impl ImageWriter {
@@ -552,6 +676,30 @@ impl ImageWriter {
             count: 0,
             end: 0,
             short_end: None,
+            is_incremental: false,
+        })
+    }
+
+    /// Starts with all chunks of the previous backup. `raw` is its index, already
+    /// checked, and `checksum` what the client believes it to contain.
+    fn from_previous(name: &str, size: u64, raw: Vec<u8>, checksum: Digest) -> Result<Self> {
+        ensure!(
+            raw[32..64] == checksum,
+            "{name}: the previous backup is not the one that the client knows"
+        );
+        ensure!(
+            image_size(&raw) == size,
+            "{name}: the previous backup has another size"
+        );
+        Ok(Self {
+            name: name.to_string(),
+            size: Some(size),
+            index: FixedIndex::from_file(raw),
+            present: vec![true; size.div_ceil(FIXED_CHUNK_SIZE) as usize],
+            count: 0,
+            end: size,
+            short_end: (!size.is_multiple_of(FIXED_CHUNK_SIZE)).then_some(size),
+            is_incremental: true,
         })
     }
 
@@ -584,9 +732,14 @@ impl ImageWriter {
         Ok(())
     }
 
-    /// Returns the index file and its checksum.
-    fn close(self, count: u64, size: u64) -> Result<(Vec<u8>, Digest)> {
+    /// Returns the index file, its checksum and the size of the content.
+    fn close(self, count: u64, size: u64) -> Result<(Vec<u8>, Digest, u64)> {
         ensure!(self.count == count, "got {} chunks", self.count);
+        // For an incremental backup the client gives the size of what it sent.
+        let size = match self.is_incremental {
+            true => self.end,
+            false => size,
+        };
         ensure!(
             size == self.end && self.size.is_none_or(|expected| expected == size),
             "got {} bytes",
@@ -598,7 +751,8 @@ impl ImageWriter {
             "a chunk in the middle is too small"
         );
         ensure!(self.present.iter().all(|set| *set), "chunks are missing");
-        Ok(self.index.finish(size, random_uuid()?, now()))
+        let (index, checksum) = self.index.finish(size, random_uuid()?, now());
+        Ok((index, checksum, size))
     }
 }
 
@@ -626,7 +780,6 @@ pub async fn speedtest(req: Request<Incoming>) -> Result<Reply, Infallible> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::check_index;
 
     const CHUNK: u64 = FIXED_CHUNK_SIZE;
 
@@ -641,7 +794,7 @@ mod tests {
             writer.set(2 * CHUNK, 512, &[3; 32]).unwrap();
             writer.set(0, CHUNK, &[1; 32]).unwrap();
             writer.set(CHUNK, CHUNK, &[2; 32]).unwrap();
-            let (index, checksum) = writer.close(3, 2 * CHUNK + 512).unwrap();
+            let (index, checksum, _) = writer.close(3, 2 * CHUNK + 512).unwrap();
             check_index("disk.img.fidx", &index).unwrap();
             assert_eq!(checksum, sha256(&[[1; 32], [2; 32], [3; 32]].concat()));
         }
@@ -664,6 +817,35 @@ mod tests {
     }
 
     #[test]
+    fn continues_the_previous_image() {
+        let size = 2 * CHUNK + 512;
+        let mut writer = writer(Some(size));
+        writer.set(0, CHUNK, &[1; 32]).unwrap();
+        writer.set(CHUNK, CHUNK, &[2; 32]).unwrap();
+        writer.set(2 * CHUNK, 512, &[3; 32]).unwrap();
+        let (raw, checksum, _) = writer.close(3, size).unwrap();
+        let next = |size, checksum| {
+            ImageWriter::from_previous("disk.img.fidx", size, raw.clone(), checksum)
+        };
+        assert!(next(size, [0; 32]).is_err());
+        assert!(next(size + 1, checksum).is_err());
+
+        let same = next(size, checksum).unwrap().close(0, 0).unwrap();
+        assert_eq!((same.1, same.2), (checksum, size));
+
+        let mut writer = next(size, checksum).unwrap();
+        assert!(writer.set(2 * CHUNK, CHUNK, &[4; 32]).is_err());
+        assert!(writer.set(CHUNK, 512, &[4; 32]).is_err());
+        writer.set(CHUNK, CHUNK, &[4; 32]).unwrap();
+        writer.set(2 * CHUNK, 512, &[5; 32]).unwrap();
+        let (index, checksum, whole) = writer.close(2, CHUNK + 512).unwrap();
+        check_index("disk.img.fidx", &index).unwrap();
+        assert_eq!(whole, size);
+        assert_eq!(checksum, sha256(&[[1; 32], [4; 32], [5; 32]].concat()));
+        assert!(next(size, checksum).is_err());
+    }
+
+    #[test]
     fn archives_need_chunks_in_order() {
         let writer = || {
             let mut writer = ArchiveWriter::new("root.pxar.didx");
@@ -671,7 +853,7 @@ mod tests {
             writer.push(100, CHUNK, &[2; 32]).unwrap();
             writer
         };
-        let (index, _) = writer().close(2, CHUNK + 100).unwrap();
+        let (index, ..) = writer().close(2, CHUNK + 100).unwrap();
         check_index("root.pxar.didx", &index).unwrap();
         for offset in [0, 100, CHUNK + 99, CHUNK + 101] {
             assert!(writer().push(offset, 1, &[3; 32]).is_err());

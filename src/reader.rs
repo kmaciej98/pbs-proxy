@@ -8,23 +8,23 @@ use hyper::body::Incoming;
 use hyper::{Method, Request};
 use tracing::warn;
 
-use crate::api::{App, ReadGuard};
+use crate::api::App;
 use crate::format::{MAX_INDEX_SIZE, check_index, parse_digest};
 use crate::http::{ApiError, ApiResult, Params, param, query_params, reply_binary};
+use crate::repo::InUse;
 use crate::server::Reply;
 use crate::snapshot::{Snapshot, check_file_name};
 
 pub struct Reader {
     app: Arc<App>,
     snapshot: Snapshot,
-    /// Keeps the backup from being deleted meanwhile.
-    _guard: ReadGuard,
+    _in_use: InUse,
 }
 
 impl Reader {
     pub fn new(app: Arc<App>, snapshot: Snapshot) -> Self {
         Self {
-            _guard: app.guard_reading(&snapshot),
+            _in_use: app.repo.use_backup(&snapshot),
             app,
             snapshot,
         }

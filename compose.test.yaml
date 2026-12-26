@@ -91,6 +91,17 @@ services:
     volumes:
       - ./.testenv:/testenv:ro
 
+  qemu:
+    build: tests/docker/qemu
+    profiles: [client]
+    init: true
+    command: ["sleep", "infinity"]
+    environment:
+      PBS_PASSWORD_FILE: /testenv/password
+      XDG_RUNTIME_DIR: /tmp
+    volumes:
+      - ./.testenv:/testenv:ro
+
 # Build caches survive `down -v`; scripts/test.sh creates them.
 volumes:
   target:

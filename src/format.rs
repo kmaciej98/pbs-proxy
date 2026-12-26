@@ -151,6 +151,11 @@ impl FixedIndex {
         Self { raw }
     }
 
+    /// Continues with the content of a file that `check_index` accepted.
+    pub fn from_file(raw: Vec<u8>) -> Self {
+        Self { raw }
+    }
+
     pub fn set(&mut self, position: usize, digest: &Digest) {
         let start = INDEX_HEADER + position * 32;
         if self.raw.len() < start + 32 {
@@ -232,14 +237,57 @@ fn check_dynamic_index(raw: &[u8]) -> Result<()> {
         entries.len().is_multiple_of(DYNAMIC_ENTRY),
         "incomplete entry"
     );
+    let (entries, _) = entries.as_chunks::<DYNAMIC_ENTRY>();
+    ensure!(
+        entries.first().is_none_or(|entry| read_end(entry) > 0)
+            && entries.is_sorted_by(|entry, next| read_end(entry) < read_end(next)),
+        "chunks out of order"
+    );
     Ok(())
+}
+
+/// Reads the number at the start of an entry of a dynamic index.
+fn read_end(entry: &[u8]) -> u64 {
+    let mut end = [0; 8];
+    end.copy_from_slice(&entry[..8]);
+    u64::from_le_bytes(end)
+}
+
+/// Returns digest and size of the chunks in an index that `check_index`
+/// accepted.
+pub fn index_chunks(raw: &[u8]) -> impl Iterator<Item = (Digest, u64)> {
+    let image_size = raw.starts_with(&FIXED_INDEX).then(|| image_size(raw));
+    let entry_size = match image_size {
+        Some(_) => 32,
+        None => DYNAMIC_ENTRY,
+    };
+    let mut start = 0;
+    raw[INDEX_HEADER..]
+        .chunks_exact(entry_size)
+        .map(move |entry| {
+            let end = match image_size {
+                Some(size) => size.min(start + FIXED_CHUNK_SIZE),
+                None => read_end(entry),
+            };
+            let size = end - start;
+            start = end;
+            let mut digest = Digest::default();
+            digest.copy_from_slice(&entry[entry_size - 32..]);
+            (digest, size)
+        })
+}
+
+/// Size of the disk image that a complete `.fidx` file describes.
+pub fn image_size(raw: &[u8]) -> u64 {
+    let mut size = [0; 8];
+    size.copy_from_slice(&raw[64..72]);
+    u64::from_le_bytes(size)
 }
 
 fn check_fixed_index(raw: &[u8]) -> Result<()> {
     let digests = check_header(raw, &FIXED_INDEX)?;
-    let size = u64::from_le_bytes(raw[64..72].try_into()?);
     ensure!(
-        size.div_ceil(FIXED_CHUNK_SIZE) * 32 == digests.len() as u64,
+        image_size(raw).div_ceil(FIXED_CHUNK_SIZE) * 32 == digests.len() as u64,
         "wrong number of chunks"
     );
     Ok(())
@@ -352,6 +400,8 @@ mod tests {
         assert_eq!(raw[4096..], [[1; 32], [2; 32]].concat());
         assert_eq!(checksum, sha256(&raw[4096..]));
         check_fixed_index(&raw).unwrap();
+        let chunks: Vec<_> = index_chunks(&raw).collect();
+        assert_eq!(chunks, [([1; 32], FIXED_CHUNK_SIZE), ([2; 32], 512)]);
         for position in [0, 40, 67, 4096] {
             let mut damaged = raw.clone();
             damaged[position] ^= 0x80;
@@ -372,9 +422,20 @@ mod tests {
         assert_eq!(raw[4136..4144], (1u64 << 33).to_le_bytes());
         assert_eq!(checksum, sha256(&raw[4096..]));
         check_index("root.pxar.didx", &raw).unwrap();
+        let chunks: Vec<_> = index_chunks(&raw).collect();
+        assert_eq!(chunks, [([1; 32], 100), ([2; 32], (1 << 33) - 100)]);
         assert!(check_index("disk.img.fidx", &raw).is_err());
         assert!(check_index("root.pxar.didx", &raw[..4096 + 40]).is_err());
         assert!(check_index("root.pxar.didx", &raw[..10]).is_err());
+
+        for ends in [&[0][..], &[100, 100], &[100, 99]] {
+            let mut disordered = DynamicIndex::default();
+            for end in ends {
+                disordered.push(*end, &[1; 32]).unwrap();
+            }
+            let (raw, _) = disordered.finish([9; 16], 1000);
+            assert!(check_index("root.pxar.didx", &raw).is_err());
+        }
     }
 
     #[test]
