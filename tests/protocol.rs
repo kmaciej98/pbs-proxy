@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use common::{KEYS, Link, SERVERS};
 use http_body_util::{BodyExt, Empty};
@@ -189,6 +189,29 @@ impl Session {
         Ok((status, data))
     }
 
+    /// Uploads like the real clients, which stop at the first sign of trouble
+    /// and then never see the reply.
+    async fn upload(&self, path: &str, mut data: Bytes) -> Result<Answer> {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("https://localhost/{path}"))
+            .body(())?;
+        let mut sender = self.sender.clone().ready().await?;
+        let (response, mut stream) = sender.send_request(request, false)?;
+        while !data.is_empty() {
+            stream.reserve_capacity(data.len());
+            let capacity = std::future::poll_fn(|cx| stream.poll_capacity(cx)).await;
+            let capacity = capacity.context("stream closed")??;
+            let part = data.split_to(capacity.min(data.len()));
+            stream.send_data(part, data.is_empty())?;
+        }
+        let response = response.await?;
+        let status = response.status();
+        let mut body = response.into_body();
+        let message = body.data().await.context("no message")??;
+        Ok((status, message.to_vec()))
+    }
+
     async fn ok(&self, method: &str, path: &str, body: impl Into<Bytes>) -> Result<Value> {
         let (status, data) = self.send(method, path, body).await?;
         ensure!(
@@ -332,6 +355,23 @@ async fn mistakes_end_the_backup() -> Result<()> {
         ensure!(status == StatusCode::BAD_REQUEST);
         ensure!(String::from_utf8_lossy(&again) == message);
         ensure!(proxy.list().await?.is_empty());
+    }
+    Ok(())
+}
+
+/// Large uploads get the reason as well, not just a closed stream.
+#[tokio::test]
+#[ignore = "needs compose.test.yaml"]
+async fn failed_uploads_get_the_reason() -> Result<()> {
+    let proxy = Proxy::start(24040).await?;
+    let session = proxy.backup("100", 1).await?;
+    let data = vec![7; 3 * 1024 * 1024];
+    let path = chunk_path(&json!(9), [1; 32], data.len(), &data);
+    let uploads = (0..8).map(|_| session.upload(&path, data.clone().into()));
+    for answer in futures_util::future::join_all(uploads).await {
+        let (status, message) = answer?;
+        ensure!(status == StatusCode::BAD_REQUEST);
+        ensure!(message == b"no such writer 9");
     }
     Ok(())
 }

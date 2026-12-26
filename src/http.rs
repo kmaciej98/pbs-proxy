@@ -104,9 +104,9 @@ pub fn number<T: std::str::FromStr>(params: &Params, name: &str) -> Result<T> {
 
 /// Reads a body of at most `limit` bytes. `expected` avoids copying it around
 /// while it grows.
-pub async fn read_body(mut body: Incoming, expected: usize, limit: usize) -> Result<Vec<u8>> {
+pub async fn read_body(body: &mut Incoming, expected: usize, limit: usize) -> Result<Vec<u8>> {
     let mut data = Vec::with_capacity(expected.min(limit));
-    while let Some(part) = next_part(&mut body).await? {
+    while let Some(part) = next_part(body).await? {
         ensure!(
             data.len() + part.len() <= limit,
             "request body larger than {limit} bytes"
@@ -117,9 +117,9 @@ pub async fn read_body(mut body: Incoming, expected: usize, limit: usize) -> Res
 }
 
 /// Reads a body to its end without keeping it and returns its size.
-pub async fn discard_body(mut body: Incoming) -> Result<usize> {
+pub async fn discard_body(body: &mut Incoming) -> Result<usize> {
     let mut size = 0;
-    while let Some(part) = next_part(&mut body).await? {
+    while let Some(part) = next_part(body).await? {
         size += part.len();
     }
     Ok(size)

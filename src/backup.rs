@@ -40,6 +40,10 @@ const MAX_WRITERS: usize = 64;
 /// How long a client may take to notice that its backup failed.
 const FAILED_SESSION_GRACE: Duration = Duration::from_secs(10);
 
+/// How long to wait for the rest of a request that failed already. Shorter than
+/// the grace period, so that the reply still arrives.
+const REJECTED_BODY_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct Backup {
     app: Arc<App>,
     snapshot: Snapshot,
@@ -145,28 +149,33 @@ impl Backup {
     }
 
     pub async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply, Infallible> {
-        let is_get = req.method() == Method::GET;
+        let (head, mut body) = req.into_parts();
+        let req = Request::from_parts(head, ());
         let result = tokio::select! {
             biased;
             err = self.failed() => Err(err),
-            result = self.route(req) => result,
+            result = self.route(&req, &mut body) => result,
         };
-        Ok(result.unwrap_or_else(|err| {
-            if !is_get {
-                self.fail(&err.message);
-            }
-            err.reply()
-        }))
+        let err = match result {
+            Ok(reply) => return Ok(reply),
+            Err(err) => err,
+        };
+        if req.method() != Method::GET {
+            self.fail(&err.message);
+        }
+        // A reply before the end of the request resets the stream, and clients
+        // still sending then report the reset instead of our message.
+        let _ = tokio::time::timeout(REJECTED_BODY_TIMEOUT, discard_body(&mut body)).await;
+        Ok(err.reply())
     }
 
-    async fn route(self: &Arc<Self>, req: Request<Incoming>) -> ApiResult {
-        let params = query_params(&req);
-        let path = req.uri().path().to_string();
-        match (req.method(), path.as_str()) {
-            (&Method::POST, "/blob") => self.blob(&params, req).await,
+    async fn route(self: &Arc<Self>, req: &Request<()>, body: &mut Incoming) -> ApiResult {
+        let params = query_params(req);
+        match (req.method(), req.uri().path()) {
+            (&Method::POST, "/blob") => self.blob(&params, body).await,
             (&Method::POST, "/fixed_index") => Ok(reply_data(self.create_image(&params)?.into())),
-            (&Method::POST, "/fixed_chunk") => self.chunk(&params, req).await,
-            (&Method::PUT, "/fixed_index") => self.append(req).await,
+            (&Method::POST, "/fixed_chunk") => self.chunk(&params, body).await,
+            (&Method::PUT, "/fixed_index") => self.append(body).await,
             (&Method::POST, "/fixed_close") => self.close_image(&params).await,
             (&Method::POST, "/finish") => {
                 // Must not stop halfway if the client disconnects.
@@ -189,13 +198,13 @@ impl Backup {
         }
     }
 
-    async fn blob(&self, params: &Params, req: Request<Incoming>) -> ApiResult {
+    async fn blob(&self, params: &Params, body: &mut Incoming) -> ApiResult {
         let name = param(params, "file-name")?;
         check_file_name(name)?;
         if !name.ends_with(".blob") {
             return Err(anyhow!("{name:?} is not a blob").into());
         }
-        let (_memory, data) = self.receive(params, req).await?;
+        let (_memory, data) = self.receive(params, body).await?;
         let blob = Blob::parse(&data).with_context(|| name.to_string())?;
         if self.app.require_encryption && !blob.encrypted && !is_never_encrypted(name) {
             return Err(anyhow!(UNENCRYPTED_ERROR).into());
@@ -210,7 +219,7 @@ impl Backup {
         Ok(reply_data(Value::Null))
     }
 
-    async fn chunk(&self, params: &Params, req: Request<Incoming>) -> ApiResult {
+    async fn chunk(&self, params: &Params, body: &mut Incoming) -> ApiResult {
         let digest = parse_digest(param(params, "digest")?)?;
         let size: usize = number(params, "size")?;
         let encoded_size: usize = number(params, "encoded-size")?;
@@ -223,9 +232,9 @@ impl Backup {
         }
 
         let received = if self.app.index.has_chunk(digest).await? {
-            discard_body(req.into_body()).await?
+            discard_body(body).await?
         } else {
-            let (_memory, data) = self.receive(params, req).await?;
+            let (_memory, data) = self.receive(params, body).await?;
             let encrypt = self.app.require_encryption;
             // Hashing takes a while, keep it off the async threads.
             let checked = tokio::task::spawn_blocking(move || {
@@ -253,13 +262,13 @@ impl Backup {
     async fn receive(
         &self,
         params: &Params,
-        req: Request<Incoming>,
+        body: &mut Incoming,
     ) -> Result<(SemaphorePermit<'_>, Vec<u8>)> {
         let size: usize = number(params, "encoded-size")?;
         ensure!(size <= MAX_ENCODED_SIZE, "encoded-size {size} is too large");
         let kib = size.div_ceil(1024) as u32;
         let memory = self.app.chunk_memory.acquire_many(kib).await?;
-        let data = read_body(req.into_body(), size, size).await?;
+        let data = read_body(body, size, size).await?;
         ensure!(
             data.len() == size,
             "got {} instead of {size} bytes",
@@ -291,8 +300,8 @@ impl Backup {
         Ok(wid)
     }
 
-    async fn append(&self, req: Request<Incoming>) -> ApiResult {
-        let body = read_body(req.into_body(), 0, MAX_APPEND_BODY).await?;
+    async fn append(&self, body: &mut Incoming) -> ApiResult {
+        let body = read_body(body, 0, MAX_APPEND_BODY).await?;
         let append: Append = serde_json::from_slice(&body).context("invalid request")?;
         if append.digest_list.len() != append.offset_list.len() {
             return Err(anyhow!("digest-list and offset-list differ in length").into());
@@ -536,9 +545,9 @@ impl ImageWriter {
 /// stores nothing.
 pub async fn speedtest(req: Request<Incoming>) -> Result<Reply, Infallible> {
     let result = match (req.method(), req.uri().path()) {
-        (&Method::POST, "/speedtest") => {
-            discard_body(req.into_body()).await.map_err(ApiError::from)
-        }
+        (&Method::POST, "/speedtest") => discard_body(&mut req.into_body())
+            .await
+            .map_err(ApiError::from),
         _ => Err(ApiError::not_found("not available in a benchmark")),
     };
     Ok(match result {

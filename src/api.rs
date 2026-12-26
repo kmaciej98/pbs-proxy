@@ -172,7 +172,7 @@ impl App {
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("application/json"));
-        let body = read_body(req.into_body(), 0, MAX_LOGIN_BODY).await?;
+        let body = read_body(&mut req.into_body(), 0, MAX_LOGIN_BODY).await?;
         let (user, password) = if is_json {
             let body: Value = serde_json::from_slice(&body).context("login")?;
             let get = |name: &str| body[name].as_str().unwrap_or_default().to_string();

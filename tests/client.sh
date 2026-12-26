@@ -196,10 +196,12 @@ toxic toxic add -n slow -t bandwidth -a rate=4096 -u openssh
     silence
     now_ms > .testenv/silent
 ) &
-if backup 103 --keyfile "$key"; then
+if backup 103 --keyfile "$key" > .testenv/output 2>&1; then
     fail "backup succeeded without a server"
 fi
 end=$(now_ms)
+tail -n 2 .testenv/output
+grep -q "no response within" .testenv/output || fail "the client does not show the reason"
 wait
 elapsed=$((end - $(cat .testenv/silent)))
 echo "failed $elapsed ms after the server went silent"

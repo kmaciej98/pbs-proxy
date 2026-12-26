@@ -4,8 +4,10 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src src
 # The cache survives between builds, so only changed code is compiled again.
+# Cargo goes by file times, which may be older than the cache.
 RUN --mount=type=cache,target=/target --mount=type=cache,target=/usr/local/cargo/registry \
-    CARGO_TARGET_DIR=/target cargo build --locked --release --jobs 2 \
+    touch src/*.rs \
+    && CARGO_TARGET_DIR=/target cargo build --locked --release --jobs 2 \
     && cp /target/release/pbs-proxy /pbs-proxy \
     && mkdir /data
 
