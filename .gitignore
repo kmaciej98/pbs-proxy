@@ -5,7 +5,6 @@
 /data/
 /.testenv/
 *.env
-*.local.toml
 *.local.yaml
 
 # keys and secrets
@@ -22,5 +21,5 @@ known_hosts
 .vscode/
 .claude/settings.local.json
 
-# local copy of config.example.toml
-/config.toml
+# local copy of config.example.yaml
+/config.yaml

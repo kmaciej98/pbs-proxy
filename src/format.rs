@@ -49,7 +49,7 @@ const MASTER_KEY_NAME: &str = "rsa-encrypted.key.blob";
 
 pub const UNENCRYPTED_ERROR: &str = "unencrypted backups are not accepted: \
      set an encryption key for this storage in Proxmox VE, \
-     or require_encryption = false in the proxy configuration";
+     or require_encryption: false in the proxy configuration";
 
 /// A chunk or blob with a valid header and checksum.
 pub struct Blob<'a> {

@@ -30,16 +30,16 @@ JSON
     # The proxy runs as another user.
     install -o 65532 -m 600 "$env/client_key" "$env/proxy_key"
     echo "test password 100%" > "$env/password"
-    cat > "$env/proxy.toml" <<TOML
-[login]
-user = "backup@pbs"
-password_file = "/testenv/password"
-[sftp]
-host = "toxiproxy"
-user = "proxytest"
-key_file = "/testenv/proxy_key"
-host_key = "$(cut -d' ' -f1,2 "$env/host_key.pub")"
-TOML
+    cat > "$env/proxy.yaml" <<YAML
+login:
+  user: backup@pbs
+  password_file: /testenv/password
+sftp:
+  host: toxiproxy
+  user: proxytest
+  key_file: /testenv/proxy_key
+  host_key: $(cut -d' ' -f1,2 "$env/host_key.pub")
+YAML
     cat > "$env/toxiproxy.json" <<JSON
 [{"name": "openssh", "listen": "0.0.0.0:23001", "upstream": "sftp-openssh:22", "enabled": true},
  {"name": "sftpgo", "listen": "0.0.0.0:23002", "upstream": "sftp-sftpgo:2022", "enabled": true}]

@@ -1,4 +1,4 @@
-//! Configuration from a TOML file, overridden by environment variables.
+//! Configuration from a YAML file, overridden by environment variables.
 
 use std::fs;
 use std::net::SocketAddr;
@@ -8,13 +8,13 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use russh::keys::PublicKey;
 use serde::Deserialize;
-use toml::{Table, Value};
+use serde_json::{Map, Value};
 
 use crate::format::MAX_ENCODED_SIZE;
 use crate::sftp;
 use crate::snapshot::is_safe_name;
 
-/// `PBS_PROXY_SFTP__HOST=example.com` sets `host` in the section `[sftp]`.
+/// `PBS_PROXY_SFTP__HOST=example.com` sets `host` in the section `sftp`.
 const ENV_PREFIX: &str = "PBS_PROXY_";
 /// Used by the command line, not part of the configuration.
 const ENV_RESERVED: [&str; 2] = ["PBS_PROXY_CONFIG", "PBS_PROXY_LOG"];
@@ -114,22 +114,22 @@ fn default_request_timeout() -> u64 {
 impl Config {
     /// Reads `path`, which may be missing if the environment has everything.
     pub fn load(path: &Path, env: impl Iterator<Item = (String, String)>) -> Result<Self> {
-        let mut table = match fs::read_to_string(path) {
-            Ok(text) => text
-                .parse::<Table>()
-                .with_context(|| format!("parsing {path:?}"))?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Table::new(),
+        let mut settings = match fs::read_to_string(path) {
+            // A file with nothing but comments counts as empty.
+            Ok(text) => serde_saphyr::from_str::<Option<Map<_, _>>>(&text)
+                .with_context(|| format!("parsing {path:?}"))?
+                .unwrap_or_default(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Map::new(),
             Err(err) => return Err(err).with_context(|| format!("reading {path:?}")),
         };
         for (name, value) in env {
             if let Some(key) = name.strip_prefix(ENV_PREFIX)
                 && !ENV_RESERVED.contains(&name.as_str())
             {
-                set(&mut table, key, &value).with_context(|| format!("applying {name}"))?;
+                set(&mut settings, key, &value).with_context(|| format!("applying {name}"))?;
             }
         }
-        let config: Self = Value::Table(table)
-            .try_into()
+        let config: Self = serde_json::from_value(Value::Object(settings))
             .with_context(|| format!("invalid configuration ({path:?} and environment)"))?;
         config.check()?;
         Ok(config)
@@ -205,24 +205,24 @@ impl Sftp {
     }
 }
 
-/// Sets `SECTION__KEY`. Values that are not valid TOML are taken as strings.
-fn set(table: &mut Table, key: &str, value: &str) -> Result<()> {
+/// Sets `SECTION__KEY`. Numbers and so on are written as in the file, anything
+/// that is not valid there is taken as text.
+fn set(settings: &mut Map<String, Value>, key: &str, value: &str) -> Result<()> {
     let key = key.to_ascii_lowercase();
-    let (table, name) = match key.split_once("__") {
+    let (section, name) = match key.split_once("__") {
         Some((section, name)) => {
-            let section = table
+            let section = settings
                 .entry(section)
-                .or_insert_with(|| Value::Table(Table::new()));
-            (section.as_table_mut().context("not a section")?, name)
+                .or_insert_with(|| Value::Object(Map::new()));
+            (section.as_object_mut().context("not a section")?, name)
         }
-        None => (table, key.as_str()),
+        None => (settings, key.as_str()),
     };
-    let parsed = format!("value = {value}").parse::<Table>();
-    let value = match parsed.ok().and_then(|mut parsed| parsed.remove("value")) {
-        Some(value) => value,
-        None => Value::String(value.to_string()),
+    let value = match serde_saphyr::from_str(value) {
+        Ok(Value::Null | Value::Object(_)) | Err(_) => Value::String(value.to_string()),
+        Ok(value) => value,
     };
-    table.insert(name.to_string(), value);
+    section.insert(name.to_string(), value);
     Ok(())
 }
 
@@ -243,7 +243,7 @@ mod tests {
     fn load(extra: &[(&str, &str)]) -> Result<Config> {
         let env = ENV.iter().chain(extra);
         Config::load(
-            Path::new("/nonexistent/config.toml"),
+            Path::new("/nonexistent/config.yaml"),
             env.map(|(name, value)| (name.to_string(), value.to_string())),
         )
     }
@@ -276,5 +276,55 @@ mod tests {
         ] {
             assert!(load(&[(name, value)]).is_err(), "{name}={value}");
         }
+    }
+
+    #[test]
+    fn reads_the_example() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let example = include_str!("../config.example.yaml");
+        let load = |text: &str, env: &[(&str, &str)]| {
+            fs::write(&path, text).unwrap();
+            let env = env
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()));
+            Config::load(&path, env)
+        };
+        let config = load(example, &[]).unwrap();
+        assert_eq!(config.login.user, "backup@pbs");
+        assert_eq!(config.sftp.host, "sftp.example.com");
+        assert!(matches!(&config.sftp.host_key, OneOrMany::One(key) if key.starts_with("ssh-")));
+        assert_eq!(config.capacity_bytes, None);
+
+        // The settings that are commented out are valid, too.
+        let mut all = example.to_string();
+        for name in [
+            "capacity_bytes",
+            "connections",
+            "connect_timeout_secs",
+            "request_timeout_secs",
+        ] {
+            let comment = format!("# {name}: ");
+            assert!(all.contains(&comment), "{name}");
+            all = all.replace(&comment, &comment[2..]);
+        }
+        let config = load(&all, &[("PBS_PROXY_SFTP__PORT", "23")]).unwrap();
+        assert_eq!(config.capacity_bytes, Some(1_000_000_000_000));
+        assert_eq!(config.sftp.request_timeout_secs, 30);
+        assert_eq!(config.sftp.port, 23);
+
+        assert!(load("# nothing\n", &ENV).is_ok());
+        assert!(load("", &ENV).is_ok());
+        for text in [
+            "sftp: [",
+            "listen",
+            "datastore: a\ndatastore: b",
+            "[sftp]\nport = 1",
+        ] {
+            assert!(load(text, &ENV).is_err(), "{text}");
+        }
+        let list = "sftp:\n  host_key:\n    - ssh-ed25519 AAAA\n    - ssh-rsa BBBB\n";
+        let config = load(list, &ENV[..6]).unwrap();
+        assert!(matches!(config.sftp.host_key, OneOrMany::Many(keys) if keys.len() == 2));
     }
 }

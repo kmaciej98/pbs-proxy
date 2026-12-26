@@ -28,14 +28,14 @@ key.
    which must be able to read them.
 
    ```bash
-   cp config.example.toml config.toml
+   cp config.example.yaml config.yaml
    mkdir secrets
    ssh-keygen -t ed25519 -N "" -C pbs-proxy -f secrets/ssh_key
    openssl rand -hex 24 > secrets/login_password
    chown -R 65532:65532 secrets && chmod 700 secrets
    ```
 
-2. Add `secrets/ssh_key.pub` to the SFTP account and fill in `config.toml`.
+2. Add `secrets/ssh_key.pub` to the SFTP account and fill in `config.yaml`.
    The host key is mandatory; compare it with what your provider publishes.
 
 3. Start the proxy and print the fingerprint of its certificate.

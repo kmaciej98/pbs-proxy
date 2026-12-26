@@ -57,7 +57,7 @@ services:
         - ./.testenv:/testenv:ro
     environment:
       <<: &proxy-env
-        PBS_PROXY_CONFIG: /testenv/proxy.toml
+        PBS_PROXY_CONFIG: /testenv/proxy.yaml
         PBS_PROXY_LOG: info,pbs_proxy=debug
       PBS_PROXY_SFTP__PORT: "23001"
 

@@ -21,7 +21,7 @@ struct Args {
     #[arg(
         long,
         env = "PBS_PROXY_CONFIG",
-        default_value = "/etc/pbs-proxy/config.toml"
+        default_value = "/etc/pbs-proxy/config.yaml"
     )]
     config: PathBuf,
     #[command(subcommand)]
