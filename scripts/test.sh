@@ -15,7 +15,7 @@ if [ "$free_kb" -lt $((3 * 1024 * 1024)) ]; then
 fi
 
 # Throwaway keys, shared by both test servers.
-if [ ! -f "$env/sftpgo.json" ]; then
+if [ ! -f "$env/toxiproxy.json" ]; then
     rm -rf "$env"
     mkdir "$env" # sshd reads the public key as the test user
     for key in host_key client_key other_key; do
@@ -26,6 +26,23 @@ if [ ! -f "$env/sftpgo.json" ]; then
   "username": "proxytest", "status": 1, "home_dir": "/srv/sftpgo/data/proxytest",
   "permissions": {"/": ["*"]}, "public_keys": ["$(cat "$env/client_key.pub")"]
 }]}
+JSON
+    # The proxy runs as another user.
+    install -o 65532 -m 600 "$env/client_key" "$env/proxy_key"
+    echo "test password 100%" > "$env/password"
+    cat > "$env/proxy.toml" <<TOML
+[login]
+user = "backup@pbs"
+password_file = "/testenv/password"
+[sftp]
+host = "toxiproxy"
+user = "proxytest"
+key_file = "/testenv/proxy_key"
+host_key = "$(cut -d' ' -f1,2 "$env/host_key.pub")"
+TOML
+    cat > "$env/toxiproxy.json" <<JSON
+[{"name": "openssh", "listen": "0.0.0.0:23001", "upstream": "sftp-openssh:22", "enabled": true},
+ {"name": "sftpgo", "listen": "0.0.0.0:23002", "upstream": "sftp-sftpgo:2022", "enabled": true}]
 JSON
 fi
 
@@ -40,6 +57,7 @@ docker volume create pbs-proxy-cargo >/dev/null
 
 echo "== build"
 $compose run --rm rust cargo build --locked --tests --examples
+$compose build proxy-openssh
 
 echo "== start test servers"
 $compose up -d --build sftp-openssh sftp-sftpgo toxiproxy
@@ -48,20 +66,8 @@ sleep 3
 echo "== unit and integration tests"
 $compose run --rm rust cargo test --locked -- --include-ignored --show-output --test-threads=2
 
-echo "== official client: session upgrade"
-$compose up -d --build upgrade-server
-sleep 1
-server=$($compose ps -q upgrade-server)
-fingerprint=$(docker logs "$server" 2>/dev/null | awk '$1 == "fingerprint" { print $2 }')
-[ -n "$fingerprint" ] || { echo "upgrade server did not start" >&2; exit 1; }
-$compose run --rm \
-    -e PBS_FINGERPRINT="$fingerprint" \
-    -e PBS_PASSWORD=00000000-0000-0000-0000-000000000000 \
-    pbs-client sh -ec '
-        proxmox-backup-client version
-        proxmox-backup-client benchmark --repository "backup@pbs!test@upgrade-server:test"
-    '
-docker logs "$server" > "$env/upgrade-server.log" 2>&1
-echo "4 MiB blocks received: $(grep -c "received 4194304 bytes" "$env/upgrade-server.log")"
+echo "== official client"
+$compose up -d --build proxy-openssh proxy-sftpgo pbs-client
+sh tests/client.sh
 
 echo "== all tests passed"

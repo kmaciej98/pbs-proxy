@@ -1,0 +1,280 @@
+//! Configuration from a TOML file, overridden by environment variables.
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use russh::keys::PublicKey;
+use serde::Deserialize;
+use toml::{Table, Value};
+
+use crate::format::MAX_ENCODED_SIZE;
+use crate::sftp;
+use crate::snapshot::is_safe_name;
+
+/// `PBS_PROXY_SFTP__HOST=example.com` sets `host` in the section `[sftp]`.
+const ENV_PREFIX: &str = "PBS_PROXY_";
+/// Used by the command line, not part of the configuration.
+const ENV_RESERVED: [&str; 2] = ["PBS_PROXY_CONFIG", "PBS_PROXY_LOG"];
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default = "default_listen")]
+    pub listen: SocketAddr,
+    /// Index, TLS certificate and ticket secret. Never holds backup data.
+    #[serde(default = "default_data_dir")]
+    pub data_dir: PathBuf,
+    /// Name of the datastore presented to Proxmox VE.
+    #[serde(default = "default_datastore")]
+    pub datastore: String,
+    #[serde(default = "default_true")]
+    pub require_encryption: bool,
+    /// Memory for chunks on their way to the SFTP server, shared by all backups.
+    #[serde(default = "default_chunk_memory")]
+    pub chunk_memory_mib: u32,
+    /// Capacity to report instead of what the SFTP server says.
+    pub capacity_bytes: Option<u64>,
+    pub login: Login,
+    pub sftp: Sftp,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Login {
+    /// `user@realm`, or `user@realm!token` for an API token.
+    pub user: String,
+    pub password_file: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sftp {
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub user: String,
+    pub key_file: PathBuf,
+    /// Accepted host keys, as printed by `ssh-keyscan` without the host name.
+    pub host_key: OneOrMany,
+    /// Directory of the repository, relative to the login directory or absolute.
+    #[serde(default = "default_path")]
+    pub path: String,
+    #[serde(default = "default_connections")]
+    pub connections: usize,
+    #[serde(default = "default_connect_timeout")]
+    pub connect_timeout_secs: u64,
+    #[serde(default = "default_request_timeout")]
+    pub request_timeout_secs: u64,
+    /// Ignore server extensions and use plain SFTP v3 only.
+    #[serde(default)]
+    pub plain: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
+}
+
+fn default_listen() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], 8007))
+}
+fn default_data_dir() -> PathBuf {
+    "/data".into()
+}
+fn default_datastore() -> String {
+    "backup".into()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_chunk_memory() -> u32 {
+    64
+}
+fn default_ssh_port() -> u16 {
+    22
+}
+fn default_path() -> String {
+    "pbs-proxy".into()
+}
+fn default_connections() -> usize {
+    4
+}
+fn default_connect_timeout() -> u64 {
+    10
+}
+fn default_request_timeout() -> u64 {
+    30
+}
+
+impl Config {
+    /// Reads `path`, which may be missing if the environment has everything.
+    pub fn load(path: &Path, env: impl Iterator<Item = (String, String)>) -> Result<Self> {
+        let mut table = match fs::read_to_string(path) {
+            Ok(text) => text
+                .parse::<Table>()
+                .with_context(|| format!("parsing {path:?}"))?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Table::new(),
+            Err(err) => return Err(err).with_context(|| format!("reading {path:?}")),
+        };
+        for (name, value) in env {
+            if let Some(key) = name.strip_prefix(ENV_PREFIX)
+                && !ENV_RESERVED.contains(&name.as_str())
+            {
+                set(&mut table, key, &value).with_context(|| format!("applying {name}"))?;
+            }
+        }
+        let config: Self = Value::Table(table)
+            .try_into()
+            .with_context(|| format!("invalid configuration ({path:?} and environment)"))?;
+        config.check()?;
+        Ok(config)
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(
+            is_safe_name(&self.datastore),
+            "invalid datastore name {:?}",
+            self.datastore
+        );
+        ensure!(
+            self.login.user.contains('@'),
+            "login.user must look like user@pbs or user@pbs!token"
+        );
+        ensure!(
+            u64::from(self.chunk_memory_mib) * 1024 * 1024 > MAX_ENCODED_SIZE as u64,
+            "chunk_memory_mib must be at least 17"
+        );
+        ensure!(
+            (1..=64).contains(&self.sftp.connections),
+            "sftp.connections must be between 1 and 64"
+        );
+        ensure!(
+            self.sftp.connect_timeout_secs > 0 && self.sftp.request_timeout_secs > 0,
+            "SFTP timeouts must not be zero"
+        );
+        let path = self.sftp.path.trim_end_matches('/');
+        ensure!(
+            !path.is_empty() && !path.split('/').any(|part| part == ".."),
+            "invalid sftp.path {:?}",
+            self.sftp.path
+        );
+        Ok(())
+    }
+
+    /// Reads the password; the file usually ends with a line break.
+    pub fn password(&self) -> Result<String> {
+        let path = &self.login.password_file;
+        let text = fs::read_to_string(path).with_context(|| format!("reading {path:?}"))?;
+        let password = text.trim_end_matches(['\r', '\n']);
+        ensure!(!password.is_empty(), "{path:?} is empty");
+        Ok(password.to_string())
+    }
+}
+
+impl Sftp {
+    pub fn client_config(&self) -> Result<sftp::Config> {
+        let keys = match &self.host_key {
+            OneOrMany::One(key) => std::slice::from_ref(key),
+            OneOrMany::Many(keys) => keys,
+        };
+        let host_keys = keys
+            .iter()
+            .map(|key| {
+                PublicKey::from_openssh(key)
+                    .with_context(|| format!("sftp.host_key: cannot parse {key:?}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(!host_keys.is_empty(), "sftp.host_key is empty");
+        russh::keys::load_secret_key(&self.key_file, None)
+            .with_context(|| format!("reading the SSH key {:?}", self.key_file))?;
+        Ok(sftp::Config {
+            host: self.host.clone(),
+            port: self.port,
+            user: self.user.clone(),
+            key_file: self.key_file.clone(),
+            host_keys,
+            connect_timeout: Duration::from_secs(self.connect_timeout_secs),
+            request_timeout: Duration::from_secs(self.request_timeout_secs),
+            plain: self.plain,
+        })
+    }
+}
+
+/// Sets `SECTION__KEY`. Values that are not valid TOML are taken as strings.
+fn set(table: &mut Table, key: &str, value: &str) -> Result<()> {
+    let key = key.to_ascii_lowercase();
+    let (table, name) = match key.split_once("__") {
+        Some((section, name)) => {
+            let section = table
+                .entry(section)
+                .or_insert_with(|| Value::Table(Table::new()));
+            (section.as_table_mut().context("not a section")?, name)
+        }
+        None => (table, key.as_str()),
+    };
+    let parsed = format!("value = {value}").parse::<Table>();
+    let value = match parsed.ok().and_then(|mut parsed| parsed.remove("value")) {
+        Some(value) => value,
+        None => Value::String(value.to_string()),
+    };
+    table.insert(name.to_string(), value);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ENV: [(&str, &str); 7] = [
+        ("PBS_PROXY_LOGIN__USER", "backup@pbs"),
+        ("PBS_PROXY_LOGIN__PASSWORD_FILE", "/run/secrets/password"),
+        ("PBS_PROXY_SFTP__HOST", "192.0.2.1"),
+        ("PBS_PROXY_SFTP__PORT", "2222"),
+        ("PBS_PROXY_SFTP__USER", "backup"),
+        ("PBS_PROXY_SFTP__KEY_FILE", "/run/secrets/ssh_key"),
+        ("PBS_PROXY_SFTP__HOST_KEY", "ssh-ed25519 AAAA"),
+    ];
+
+    fn load(extra: &[(&str, &str)]) -> Result<Config> {
+        let env = ENV.iter().chain(extra);
+        Config::load(
+            Path::new("/nonexistent/config.toml"),
+            env.map(|(name, value)| (name.to_string(), value.to_string())),
+        )
+    }
+
+    #[test]
+    fn reads_the_environment() {
+        let config = load(&[
+            ("PBS_PROXY_REQUIRE_ENCRYPTION", "false"),
+            ("PBS_PROXY_LOG", "debug"),
+            ("HOME", "/"),
+        ])
+        .unwrap();
+        assert_eq!(config.sftp.host, "192.0.2.1");
+        assert_eq!(config.sftp.port, 2222);
+        assert_eq!(config.sftp.connections, 4);
+        assert!(!config.require_encryption);
+        assert!(load(&[]).unwrap().require_encryption);
+    }
+
+    #[test]
+    fn refuses_mistakes() {
+        for (name, value) in [
+            ("PBS_PROXY_REQUIRE_ENCRYPTON", "false"),
+            ("PBS_PROXY_DATASTORE", "../x"),
+            ("PBS_PROXY_LOGIN__USER", "backup"),
+            ("PBS_PROXY_SFTP__CONNECTIONS", "0"),
+            ("PBS_PROXY_SFTP__PATH", "a/../b"),
+            ("PBS_PROXY_SFTP__PATH", "/"),
+            ("PBS_PROXY_CHUNK_MEMORY_MIB", "16"),
+        ] {
+            assert!(load(&[(name, value)]).is_err(), "{name}={value}");
+        }
+    }
+}

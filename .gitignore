@@ -21,3 +21,6 @@ known_hosts
 .idea/
 .vscode/
 .claude/settings.local.json
+
+# local copy of config.example.toml
+/config.toml

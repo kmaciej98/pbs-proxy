@@ -3,6 +3,7 @@
 
 use std::error::Error as StdError;
 use std::future::Future;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::Full;
@@ -10,17 +11,20 @@ use hyper::body::Incoming;
 use hyper::header::{CONNECTION, HeaderValue, UPGRADE};
 use hyper::service::Service;
 use hyper::{Request, Response, StatusCode, Version};
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 use crate::server::Reply;
 
 pub const BACKUP_PROTOCOL: &str = "proxmox-backup-protocol-v1";
 pub const READER_PROTOCOL: &str = "proxmox-backup-reader-protocol-v1";
 
-/// Flow control windows. They cap how much unread data a client can make us
-/// buffer per connection, so they are smaller than what clients offer.
-const STREAM_WINDOW: u32 = 4 * 1024 * 1024;
-const CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
+/// Flow control window of one request: how much data a client can make us buffer
+/// before we read it. The window of the connection has room for all requests.
+/// Otherwise requests waiting for memory could block those that hold it.
+const STREAM_WINDOW: u32 = 1024 * 1024;
+/// Pings notice clients that vanished without closing the connection.
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+const PING_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_FRAME_SIZE: u32 = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +43,7 @@ pub enum UpgradeError {
 pub fn accept<S>(
     req: Request<Incoming>,
     protocol: &'static str,
+    max_streams: u32,
     service: S,
 ) -> Result<(Reply, impl Future<Output = hyper::Result<()>> + Send), UpgradeError>
 where
@@ -65,8 +70,12 @@ where
         // HTTP/2 right away, starting with the connection preface.
         hyper::server::conn::http2::Builder::new(TokioExecutor::new())
             .initial_stream_window_size(STREAM_WINDOW)
-            .initial_connection_window_size(CONNECTION_WINDOW)
+            .initial_connection_window_size(max_streams * STREAM_WINDOW)
+            .max_concurrent_streams(max_streams)
             .max_frame_size(MAX_FRAME_SIZE)
+            .timer(TokioTimer::new())
+            .keep_alive_interval(PING_INTERVAL)
+            .keep_alive_timeout(PING_TIMEOUT)
             .serve_connection(io, service)
             .await
     };

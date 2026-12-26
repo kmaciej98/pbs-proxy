@@ -1,6 +1,5 @@
-.git
-target
-data
-.testenv
-secrets
-*.env
+# only what the build needs
+*
+!Cargo.toml
+!Cargo.lock
+!src

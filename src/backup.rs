@@ -1,0 +1,609 @@
+//! Backup session: receives the files and chunks of one backup.
+//!
+//! The backup becomes visible only in `finish`. Until then any error ends it:
+//! the session refuses everything else and its files are removed.
+
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use aws_lc_rs::rand;
+use hyper::body::Incoming;
+use hyper::{Method, Request, StatusCode};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex as AsyncMutex, SemaphorePermit, watch};
+use tracing::{info, warn};
+
+use crate::api::{App, GroupLock};
+use crate::auth::now;
+use crate::format::{
+    Blob, Digest, FIXED_CHUNK_SIZE, FixedIndex, MANIFEST_NAME, MAX_CHUNK_SIZE, MAX_ENCODED_SIZE,
+    MAX_IMAGE_SIZE, Manifest, UNENCRYPTED_ERROR, check_chunk, is_never_encrypted, parse_digest,
+    sha256,
+};
+use crate::http::{
+    ApiError, ApiResult, Params, discard_body, number, param, query_params, read_body, reply_data,
+};
+use crate::index::Entry;
+use crate::repo::Upload;
+use crate::server::Reply;
+use crate::snapshot::{Snapshot, check_file_name};
+
+/// Clients send some 100 chunks at a time, which takes about 10 KiB.
+const MAX_APPEND_BODY: usize = 256 * 1024;
+const MAX_WRITERS: usize = 64;
+/// How long a client may take to notice that its backup failed.
+const FAILED_SESSION_GRACE: Duration = Duration::from_secs(10);
+
+pub struct Backup {
+    app: Arc<App>,
+    snapshot: Snapshot,
+    upload: Upload,
+    _lock: GroupLock,
+    started: Instant,
+    content: Mutex<Content>,
+    /// The first error. It never goes away again.
+    failure: watch::Sender<Option<String>>,
+    /// Held by `finish` and `end`, so that they cannot overlap.
+    stage: AsyncMutex<Stage>,
+    received: AtomicU64,
+    stored: AtomicU64,
+}
+
+#[derive(PartialEq, Eq)]
+enum Stage {
+    Open,
+    Finished,
+    Ended,
+}
+
+#[derive(Default)]
+struct Content {
+    writers: HashMap<u64, ImageWriter>,
+    last_writer: u64,
+    /// Uploaded chunks with less than the usual content, and its size.
+    small_chunks: HashMap<Digest, u64>,
+    /// Names of files that are complete or being written.
+    names: HashSet<String>,
+    files: HashMap<String, StoredFile>,
+    /// Raw `index.json.blob`, stored last.
+    manifest: Option<Vec<u8>>,
+}
+
+struct StoredFile {
+    size: u64,
+    checksum: Digest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct Append {
+    wid: u64,
+    digest_list: Vec<String>,
+    offset_list: Vec<u64>,
+}
+
+impl Backup {
+    pub async fn start(app: Arc<App>, params: &Params) -> Result<Arc<Self>, ApiError> {
+        let snapshot = Snapshot::from_params(params)?;
+        let group = &snapshot.group;
+        let lock = app
+            .lock_group(group)
+            .ok_or_else(|| anyhow!("another backup of {group} is running"))?;
+        let previous = app
+            .index
+            .snapshots(Some(group.kind.clone()), Some(group.id.clone()))
+            .await?;
+        if let Some(last) = previous.last()
+            && last.snapshot.time >= snapshot.time
+        {
+            return Err(anyhow!("{} is not older than this backup", last.snapshot).into());
+        }
+        let upload = app.repo.begin().await?;
+        info!("{snapshot}: backup started");
+        Ok(Arc::new(Self {
+            app,
+            snapshot,
+            upload,
+            _lock: lock,
+            started: Instant::now(),
+            content: Mutex::default(),
+            failure: watch::Sender::new(None),
+            stage: AsyncMutex::new(Stage::Open),
+            received: AtomicU64::new(0),
+            stored: AtomicU64::new(0),
+        }))
+    }
+
+    /// Serves the session until the client leaves, then cleans up.
+    pub async fn run(self: Arc<Self>, session: impl Future<Output = hyper::Result<()>>) {
+        let given_up = async {
+            self.failed().await;
+            tokio::time::sleep(FAILED_SESSION_GRACE).await;
+        };
+        // Clients hang up without a goodbye, so the result means nothing.
+        tokio::select! {
+            _ = session => {}
+            () = given_up => {}
+        }
+        self.end().await;
+    }
+
+    /// Removes the backup unless it was finished.
+    pub async fn end(&self) {
+        let mut stage = self.stage.lock().await;
+        if *stage == Stage::Open {
+            *stage = Stage::Ended;
+            self.fail("the client left before the backup was finished");
+            self.app.repo.discard(&self.upload).await;
+        }
+    }
+
+    pub async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply, Infallible> {
+        let is_get = req.method() == Method::GET;
+        let result = tokio::select! {
+            biased;
+            err = self.failed() => Err(err),
+            result = self.route(req) => result,
+        };
+        Ok(result.unwrap_or_else(|err| {
+            if !is_get {
+                self.fail(&err.message);
+            }
+            err.reply()
+        }))
+    }
+
+    async fn route(self: &Arc<Self>, req: Request<Incoming>) -> ApiResult {
+        let params = query_params(&req);
+        let path = req.uri().path().to_string();
+        match (req.method(), path.as_str()) {
+            (&Method::POST, "/blob") => self.blob(&params, req).await,
+            (&Method::POST, "/fixed_index") => Ok(reply_data(self.create_image(&params)?.into())),
+            (&Method::POST, "/fixed_chunk") => self.chunk(&params, req).await,
+            (&Method::PUT, "/fixed_index") => self.append(req).await,
+            (&Method::POST, "/fixed_close") => self.close_image(&params).await,
+            (&Method::POST, "/finish") => {
+                // Must not stop halfway if the client disconnects.
+                let backup = self.clone();
+                let finish = tokio::spawn(async move { backup.finish().await });
+                finish.await.context("finish")??;
+                Ok(reply_data(Value::Null))
+            }
+            // Clients then make a full backup.
+            (&Method::GET, "/previous_backup_time") => Ok(reply_data(Value::Null)),
+            (&Method::GET, "/previous") => Err(ApiError::not_found(
+                "incremental backups are not supported yet",
+            )),
+            (_, path) if path.starts_with("/dynamic_") => Err(ApiError::not_found(
+                "container and file backups are not supported yet",
+            )),
+            (method, path) => Err(ApiError::not_found(format!(
+                "{method} {path} is not supported"
+            ))),
+        }
+    }
+
+    async fn blob(&self, params: &Params, req: Request<Incoming>) -> ApiResult {
+        let name = param(params, "file-name")?;
+        check_file_name(name)?;
+        if !name.ends_with(".blob") {
+            return Err(anyhow!("{name:?} is not a blob").into());
+        }
+        let (_memory, data) = self.receive(params, req).await?;
+        let blob = Blob::parse(&data).with_context(|| name.to_string())?;
+        if self.app.require_encryption && !blob.encrypted && !is_never_encrypted(name) {
+            return Err(anyhow!(UNENCRYPTED_ERROR).into());
+        }
+        self.reserve_name(name)?;
+        if name == MANIFEST_NAME {
+            self.content().manifest = Some(data);
+        } else {
+            self.store_file(name, &data, data.len() as u64, sha256(&data))
+                .await?;
+        }
+        Ok(reply_data(Value::Null))
+    }
+
+    async fn chunk(&self, params: &Params, req: Request<Incoming>) -> ApiResult {
+        let digest = parse_digest(param(params, "digest")?)?;
+        let size: usize = number(params, "size")?;
+        let encoded_size: usize = number(params, "encoded-size")?;
+        let wid: u64 = number(params, "wid")?;
+        if !(1..=FIXED_CHUNK_SIZE as usize).contains(&size) {
+            return Err(anyhow!("invalid chunk size {size}").into());
+        }
+        if !self.content().writers.contains_key(&wid) {
+            return Err(anyhow!("no such writer {wid}").into());
+        }
+
+        let received = if self.app.index.has_chunk(digest).await? {
+            discard_body(req.into_body()).await?
+        } else {
+            let (_memory, data) = self.receive(params, req).await?;
+            let encrypt = self.app.require_encryption;
+            // Hashing takes a while, keep it off the async threads.
+            let checked = tokio::task::spawn_blocking(move || {
+                check_chunk(&data, &digest, size, encrypt).map(|()| data)
+            });
+            let data = checked
+                .await
+                .context("checking a chunk")?
+                .with_context(|| format!("chunk {}", hex::encode(digest)))?;
+            self.app.repo.store_chunk(&digest, &data).await?;
+            self.stored.fetch_add(data.len() as u64, Ordering::Relaxed);
+            data.len()
+        };
+        if received != encoded_size {
+            return Err(anyhow!("got {received} instead of {encoded_size} bytes").into());
+        }
+        self.received.fetch_add(received as u64, Ordering::Relaxed);
+        if (size as u64) < FIXED_CHUNK_SIZE {
+            self.content().small_chunks.insert(digest, size as u64);
+        }
+        Ok(reply_data(hex::encode(digest).into()))
+    }
+
+    /// Waits until there is memory for the body, then reads it.
+    async fn receive(
+        &self,
+        params: &Params,
+        req: Request<Incoming>,
+    ) -> Result<(SemaphorePermit<'_>, Vec<u8>)> {
+        let size: usize = number(params, "encoded-size")?;
+        ensure!(size <= MAX_ENCODED_SIZE, "encoded-size {size} is too large");
+        let kib = size.div_ceil(1024) as u32;
+        let memory = self.app.chunk_memory.acquire_many(kib).await?;
+        let data = read_body(req.into_body(), size, size).await?;
+        ensure!(
+            data.len() == size,
+            "got {} instead of {size} bytes",
+            data.len()
+        );
+        Ok((memory, data))
+    }
+
+    fn create_image(&self, params: &Params) -> Result<u64> {
+        let name = param(params, "archive-name")?;
+        check_file_name(name)?;
+        ensure!(name.ends_with(".fidx"), "{name:?} is not a disk image");
+        ensure!(
+            !params.contains_key("reuse-csum"),
+            "incremental backups are not supported yet"
+        );
+        let size = match params.contains_key("size") {
+            true => Some(number(params, "size")?),
+            false => None,
+        };
+        let writer = ImageWriter::new(name, size)?;
+        self.reserve_name(name)?;
+
+        let mut content = self.content();
+        ensure!(content.writers.len() < MAX_WRITERS, "too many open files");
+        content.last_writer += 1;
+        let wid = content.last_writer;
+        content.writers.insert(wid, writer);
+        Ok(wid)
+    }
+
+    async fn append(&self, req: Request<Incoming>) -> ApiResult {
+        let body = read_body(req.into_body(), 0, MAX_APPEND_BODY).await?;
+        let append: Append = serde_json::from_slice(&body).context("invalid request")?;
+        if append.digest_list.len() != append.offset_list.len() {
+            return Err(anyhow!("digest-list and offset-list differ in length").into());
+        }
+        let digests = append.digest_list.iter();
+        let digests: Vec<Digest> = digests
+            .map(|text| parse_digest(text))
+            .collect::<Result<_>>()?;
+        if let Some(digest) = self.app.index.missing_chunk(digests.clone()).await? {
+            return Err(anyhow!("no such chunk {}", hex::encode(digest)).into());
+        }
+
+        let mut content = self.content();
+        let Content {
+            writers,
+            small_chunks,
+            ..
+        } = &mut *content;
+        let writer = writers.get_mut(&append.wid).context("no such writer")?;
+        for (digest, offset) in digests.iter().zip(append.offset_list) {
+            let size = small_chunks.get(digest).unwrap_or(&FIXED_CHUNK_SIZE);
+            writer.set(offset, *size, digest)?;
+        }
+        Ok(reply_data(Value::Null))
+    }
+
+    async fn close_image(&self, params: &Params) -> ApiResult {
+        let wid: u64 = number(params, "wid")?;
+        let count: u64 = number(params, "chunk-count")?;
+        let size: u64 = number(params, "size")?;
+        let checksum = parse_digest(param(params, "csum")?)?;
+
+        let writer = self.content().writers.remove(&wid);
+        let writer = writer.context("no such writer")?;
+        let name = writer.name.clone();
+        let (index, real_checksum) = writer
+            .close(count, size)
+            .with_context(|| format!("closing {name}"))?;
+        if real_checksum != checksum {
+            return Err(anyhow!("{name}: wrong checksum").into());
+        }
+        self.store_file(&name, &index, size, checksum).await?;
+        Ok(reply_data(Value::Null))
+    }
+
+    async fn store_file(&self, name: &str, data: &[u8], size: u64, checksum: Digest) -> Result<()> {
+        self.app.repo.store_file(&self.upload, name, data).await?;
+        let file = StoredFile { size, checksum };
+        self.content().files.insert(name.to_string(), file);
+        Ok(())
+    }
+
+    /// Checks that the backup is complete and makes it visible.
+    async fn finish(&self) -> Result<()> {
+        let mut stage = self.stage.lock().await;
+        ensure!(*stage == Stage::Open, "the backup has already ended");
+        if let Some(failure) = &*self.failure.borrow() {
+            bail!("{failure}");
+        }
+        let (raw, manifest) = self.check_complete()?;
+        let entry = Entry {
+            snapshot: self.snapshot.clone(),
+            owner: self.app.owner().to_string(),
+            manifest,
+            manifest_size: raw.len() as u64,
+        };
+        let repo = &self.app.repo;
+        repo.store_file(&self.upload, MANIFEST_NAME, &raw).await?;
+        repo.publish(&self.upload, entry).await?;
+        *stage = Stage::Finished;
+        info!(
+            "{}: backup finished in {} s, received {} MiB, stored {} MiB",
+            self.snapshot,
+            self.started.elapsed().as_secs(),
+            self.received.load(Ordering::Relaxed) >> 20,
+            self.stored.load(Ordering::Relaxed) >> 20,
+        );
+        Ok(())
+    }
+
+    /// Compares the manifest with what was uploaded. Returns it raw and decoded.
+    fn check_complete(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        let content = self.content();
+        ensure!(content.writers.is_empty(), "there are unfinished files");
+        ensure!(!content.files.is_empty(), "the backup is empty");
+        let raw = content.manifest.clone().context("no manifest")?;
+        let json = Blob::parse(&raw)
+            .and_then(|blob| blob.decode(MAX_CHUNK_SIZE))
+            .context(MANIFEST_NAME)?;
+        let manifest: Manifest = serde_json::from_slice(&json).context(MANIFEST_NAME)?;
+
+        let group = &self.snapshot.group;
+        ensure!(
+            manifest.backup_type == group.kind
+                && manifest.backup_id == group.id
+                && manifest.backup_time == self.snapshot.time,
+            "the manifest belongs to another backup"
+        );
+        for file in &manifest.files {
+            let name = &file.filename;
+            let stored = content
+                .files
+                .get(name)
+                .with_context(|| format!("{name} was not uploaded"))?;
+            ensure!(
+                file.size == stored.size && file.csum == hex::encode(stored.checksum),
+                "{name} differs from the manifest"
+            );
+            ensure!(
+                !self.app.require_encryption
+                    || file.crypt_mode == "encrypt"
+                    || is_never_encrypted(name),
+                UNENCRYPTED_ERROR
+            );
+        }
+        ensure!(
+            manifest.files.len() == content.files.len(),
+            "the manifest does not list all files"
+        );
+        Ok((raw, json))
+    }
+
+    fn reserve_name(&self, name: &str) -> Result<()> {
+        ensure!(
+            self.content().names.insert(name.to_string()),
+            "{name} was already uploaded"
+        );
+        Ok(())
+    }
+
+    fn fail(&self, message: &str) {
+        self.failure.send_if_modified(|failure| {
+            if failure.is_some() {
+                return false;
+            }
+            warn!("{}: backup failed: {message}", self.snapshot);
+            *failure = Some(message.to_string());
+            true
+        });
+    }
+
+    /// Resolves once the backup has failed.
+    async fn failed(&self) -> ApiError {
+        let mut failure = self.failure.subscribe();
+        let message = match failure.wait_for(Option::is_some).await {
+            Ok(message) => message.clone().unwrap_or_default(),
+            // Cannot happen, the sender is in `self`.
+            Err(_) => String::new(),
+        };
+        ApiError::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    fn content(&self) -> MutexGuard<'_, Content> {
+        self.content.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Collects the chunks of one disk image.
+struct ImageWriter {
+    name: String,
+    /// `None` if the client did not announce it.
+    size: Option<u64>,
+    index: FixedIndex,
+    /// Which positions of `index` are set.
+    present: Vec<bool>,
+    /// Number of calls to `set`.
+    count: u64,
+    end: u64,
+    /// End of the only chunk that may be smaller than the others.
+    short_end: Option<u64>,
+}
+
+impl ImageWriter {
+    fn new(name: &str, size: Option<u64>) -> Result<Self> {
+        ensure!(
+            size.is_none_or(|size| (1..=MAX_IMAGE_SIZE).contains(&size)),
+            "{name}: unsupported size"
+        );
+        let chunks = size.unwrap_or(0).div_ceil(FIXED_CHUNK_SIZE) as usize;
+        Ok(Self {
+            name: name.to_string(),
+            size,
+            index: FixedIndex::with_capacity(chunks),
+            present: vec![false; chunks],
+            count: 0,
+            end: 0,
+            short_end: None,
+        })
+    }
+
+    fn set(&mut self, offset: u64, size: u64, digest: &Digest) -> Result<()> {
+        let name = &self.name;
+        let end = offset.checked_add(size).context("offset out of range")?;
+        ensure!(
+            offset.is_multiple_of(FIXED_CHUNK_SIZE) && (1..=FIXED_CHUNK_SIZE).contains(&size),
+            "{name}: misplaced chunk at {offset} with {size} bytes"
+        );
+        ensure!(
+            end <= self.size.unwrap_or(MAX_IMAGE_SIZE),
+            "{name}: chunk at {offset} exceeds the image"
+        );
+        if size < FIXED_CHUNK_SIZE {
+            ensure!(
+                self.short_end.is_none_or(|other| other == end),
+                "{name}: more than one small chunk"
+            );
+            self.short_end = Some(end);
+        }
+        let position = (offset / FIXED_CHUNK_SIZE) as usize;
+        if self.present.len() <= position {
+            self.present.resize(position + 1, false);
+        }
+        self.present[position] = true;
+        self.index.set(position, digest);
+        self.count += 1;
+        self.end = self.end.max(end);
+        Ok(())
+    }
+
+    /// Returns the index file and its checksum.
+    fn close(self, count: u64, size: u64) -> Result<(Vec<u8>, Digest)> {
+        ensure!(self.count == count, "got {} chunks", self.count);
+        ensure!(
+            size == self.end && self.size.is_none_or(|expected| expected == size),
+            "got {} bytes",
+            self.end
+        );
+        ensure!(size > 0, "the image is empty");
+        ensure!(
+            self.short_end.is_none_or(|end| end == size),
+            "a chunk in the middle is too small"
+        );
+        ensure!(self.present.iter().all(|set| *set), "chunks are missing");
+        let mut uuid = [0; 16];
+        rand::fill(&mut uuid).context("no random numbers")?;
+        Ok(self.index.finish(size, uuid, now()))
+    }
+}
+
+/// Session of `proxmox-backup-client benchmark`, which measures the network and
+/// stores nothing.
+pub async fn speedtest(req: Request<Incoming>) -> Result<Reply, Infallible> {
+    let result = match (req.method(), req.uri().path()) {
+        (&Method::POST, "/speedtest") => {
+            discard_body(req.into_body()).await.map_err(ApiError::from)
+        }
+        _ => Err(ApiError::not_found("not available in a benchmark")),
+    };
+    Ok(match result {
+        Ok(size) => reply_data(json!(size)),
+        Err(err) => err.reply(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::check_fixed_index;
+
+    const CHUNK: u64 = FIXED_CHUNK_SIZE;
+
+    fn writer(size: Option<u64>) -> ImageWriter {
+        ImageWriter::new("disk.img.fidx", size).unwrap()
+    }
+
+    #[test]
+    fn collects_chunks_in_any_order() {
+        for size in [Some(2 * CHUNK + 512), None] {
+            let mut writer = writer(size);
+            writer.set(2 * CHUNK, 512, &[3; 32]).unwrap();
+            writer.set(0, CHUNK, &[1; 32]).unwrap();
+            writer.set(CHUNK, CHUNK, &[2; 32]).unwrap();
+            let (index, checksum) = writer.close(3, 2 * CHUNK + 512).unwrap();
+            check_fixed_index(&index).unwrap();
+            assert_eq!(checksum, sha256(&[[1; 32], [2; 32], [3; 32]].concat()));
+        }
+    }
+
+    #[test]
+    fn refuses_misplaced_chunks() {
+        let mut writer = writer(Some(2 * CHUNK));
+        for (offset, size) in [
+            (512, CHUNK),
+            (0, CHUNK + 1),
+            (0, 0),
+            (2 * CHUNK, CHUNK),
+            (u64::MAX - CHUNK + 1, CHUNK),
+        ] {
+            assert!(writer.set(offset, size, &[0; 32]).is_err());
+        }
+        assert!(ImageWriter::new("x.fidx", Some(0)).is_err());
+        assert!(ImageWriter::new("x.fidx", Some(u64::MAX)).is_err());
+    }
+
+    #[test]
+    fn refuses_incomplete_images() {
+        // Chunk missing at the start, at the end, or counted wrongly.
+        let mut first = writer(Some(2 * CHUNK));
+        first.set(CHUNK, CHUNK, &[1; 32]).unwrap();
+        assert!(first.close(1, 2 * CHUNK).is_err());
+        let mut last = writer(Some(2 * CHUNK));
+        last.set(0, CHUNK, &[1; 32]).unwrap();
+        assert!(last.close(1, 2 * CHUNK).is_err());
+        let mut count = writer(Some(CHUNK));
+        count.set(0, CHUNK, &[1; 32]).unwrap();
+        assert!(count.close(2, CHUNK).is_err());
+        // A small chunk before a full one.
+        let mut small = writer(None);
+        small.set(0, 512, &[1; 32]).unwrap();
+        small.set(CHUNK, CHUNK, &[1; 32]).unwrap();
+        assert!(small.close(2, 2 * CHUNK).is_err());
+        assert!(writer(None).close(0, 0).is_err());
+    }
+}

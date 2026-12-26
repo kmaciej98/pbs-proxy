@@ -1,0 +1,269 @@
+//! File formats: chunks, blobs, fixed indexes and the manifest.
+//!
+//! Chunks and blobs share one container: an 8 byte magic number, the CRC32 of
+//! the payload, for encrypted data an IV and a tag, then the payload.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, bail, ensure};
+use aws_lc_rs::digest::{self, SHA256};
+use serde::Deserialize;
+use serde_json::Value;
+
+pub type Digest = [u8; 32];
+
+/// Size of all chunks of a disk image, except for the last one.
+pub const FIXED_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+/// Largest disk image. While being backed up or restored, its index takes 64 MiB
+/// of memory.
+pub const MAX_IMAGE_SIZE: u64 = 8 << 40;
+/// Size of the index of the largest image.
+pub const MAX_INDEX_SIZE: u64 = FIXED_INDEX_HEADER as u64 + MAX_IMAGE_SIZE / FIXED_CHUNK_SIZE * 32;
+/// Limit for the content of a single chunk or blob.
+pub const MAX_CHUNK_SIZE: usize = 16 * 1024 * 1024;
+/// The same including the largest header.
+pub const MAX_ENCODED_SIZE: usize = MAX_CHUNK_SIZE + ENCRYPTED_HEADER;
+
+const HEADER: usize = 8 + 4;
+const ENCRYPTED_HEADER: usize = HEADER + 16 + 16;
+
+const PLAIN: [u8; 8] = [66, 171, 56, 7, 190, 131, 112, 161];
+const PLAIN_ZSTD: [u8; 8] = [49, 185, 88, 66, 111, 182, 163, 127];
+const ENCRYPTED: [u8; 8] = [123, 103, 133, 190, 34, 45, 76, 240];
+const ENCRYPTED_ZSTD: [u8; 8] = [230, 89, 27, 191, 11, 191, 216, 11];
+
+const FIXED_INDEX: [u8; 8] = [47, 127, 65, 237, 145, 253, 15, 205];
+const FIXED_INDEX_HEADER: usize = 4096;
+
+pub const MANIFEST_NAME: &str = "index.json.blob";
+/// The backup key, encrypted with the master key of the owner.
+const MASTER_KEY_NAME: &str = "rsa-encrypted.key.blob";
+
+pub const UNENCRYPTED_ERROR: &str = "unencrypted backups are not accepted: \
+     set an encryption key for this storage in Proxmox VE, \
+     or require_encryption = false in the proxy configuration";
+
+/// A chunk or blob with a valid header and checksum.
+pub struct Blob<'a> {
+    pub encrypted: bool,
+    compressed: bool,
+    payload: &'a [u8],
+}
+
+impl<'a> Blob<'a> {
+    pub fn parse(raw: &'a [u8]) -> Result<Self> {
+        ensure!(raw.len() >= HEADER, "too short ({} bytes)", raw.len());
+        let (header, rest) = raw.split_at(HEADER);
+        let (encrypted, compressed) = match header[..8].try_into()? {
+            PLAIN => (false, false),
+            PLAIN_ZSTD => (false, true),
+            ENCRYPTED => (true, false),
+            ENCRYPTED_ZSTD => (true, true),
+            _ => bail!("unknown format"),
+        };
+        let payload = match encrypted {
+            true => raw.get(ENCRYPTED_HEADER..).context("incomplete header")?,
+            false => rest,
+        };
+        let expected = u32::from_le_bytes(header[8..].try_into()?);
+        ensure!(crc32fast::hash(payload) == expected, "wrong CRC32");
+        Ok(Self {
+            encrypted,
+            compressed,
+            payload,
+        })
+    }
+
+    /// Returns the content of an unencrypted blob of at most `limit` bytes.
+    pub fn decode(&self, limit: usize) -> Result<Vec<u8>> {
+        ensure!(!self.encrypted, "the data is encrypted");
+        if self.compressed {
+            return zstd::bulk::decompress(self.payload, limit).context("cannot decompress");
+        }
+        ensure!(self.payload.len() <= limit, "larger than {limit} bytes");
+        Ok(self.payload.to_vec())
+    }
+}
+
+/// Checks everything about an uploaded chunk that is possible without the key.
+pub fn check_chunk(raw: &[u8], digest: &Digest, size: usize, encrypt: bool) -> Result<()> {
+    let blob = Blob::parse(raw)?;
+    if blob.encrypted {
+        ensure!(
+            blob.compressed || blob.payload.len() == size,
+            "wrong size: {} instead of {size} bytes",
+            blob.payload.len()
+        );
+        return Ok(());
+    }
+    ensure!(!encrypt, UNENCRYPTED_ERROR);
+    let data = blob.decode(size)?;
+    ensure!(
+        data.len() == size,
+        "wrong size: {} instead of {size} bytes",
+        data.len()
+    );
+    ensure!(sha256(&data) == *digest, "the content has another digest");
+    Ok(())
+}
+
+/// Whether a blob may be unencrypted even if encryption is required.
+pub fn is_never_encrypted(name: &str) -> bool {
+    matches!(name, MANIFEST_NAME | MASTER_KEY_NAME)
+}
+
+pub fn sha256(data: &[u8]) -> Digest {
+    let mut digest = Digest::default();
+    digest.copy_from_slice(digest::digest(&SHA256, data).as_ref());
+    digest
+}
+
+pub fn parse_digest(text: &str) -> Result<Digest> {
+    let mut digest = Digest::default();
+    hex::decode_to_slice(text, &mut digest).with_context(|| format!("invalid digest {text:?}"))?;
+    Ok(digest)
+}
+
+/// A `.fidx` file being filled in. It is kept in its final form, as it takes
+/// 8 MiB per TiB.
+pub struct FixedIndex {
+    raw: Vec<u8>,
+}
+
+impl FixedIndex {
+    pub fn with_capacity(chunks: usize) -> Self {
+        let mut raw = Vec::with_capacity(FIXED_INDEX_HEADER + chunks * 32);
+        raw.resize(FIXED_INDEX_HEADER, 0);
+        Self { raw }
+    }
+
+    pub fn set(&mut self, position: usize, digest: &Digest) {
+        let start = FIXED_INDEX_HEADER + position * 32;
+        if self.raw.len() < start + 32 {
+            self.raw.resize(start + 32, 0);
+        }
+        self.raw[start..start + 32].copy_from_slice(digest);
+    }
+
+    /// Returns the file for a disk image of `size` bytes and its checksum.
+    pub fn finish(mut self, size: u64, uuid: [u8; 16], ctime: i64) -> (Vec<u8>, Digest) {
+        let checksum = sha256(&self.raw[FIXED_INDEX_HEADER..]);
+        self.raw[..8].copy_from_slice(&FIXED_INDEX);
+        self.raw[8..24].copy_from_slice(&uuid);
+        self.raw[24..32].copy_from_slice(&ctime.to_le_bytes());
+        self.raw[32..64].copy_from_slice(&checksum);
+        self.raw[64..72].copy_from_slice(&size.to_le_bytes());
+        self.raw[72..80].copy_from_slice(&FIXED_CHUNK_SIZE.to_le_bytes());
+        (self.raw, checksum)
+    }
+}
+
+/// Checks that a `.fidx` file is complete and undamaged.
+pub fn check_fixed_index(raw: &[u8]) -> Result<()> {
+    ensure!(raw.starts_with(&FIXED_INDEX), "not a fixed index");
+    let digests = raw.get(FIXED_INDEX_HEADER..).context("incomplete header")?;
+    ensure!(sha256(digests) == raw[32..64], "wrong index checksum");
+    let size = u64::from_le_bytes(raw[64..72].try_into()?);
+    ensure!(
+        size.div_ceil(FIXED_CHUNK_SIZE) * 32 == digests.len() as u64,
+        "wrong number of chunks"
+    );
+    Ok(())
+}
+
+/// The parts of `index.json` that the proxy needs.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Manifest {
+    pub backup_type: String,
+    pub backup_id: String,
+    pub backup_time: i64,
+    pub files: Vec<ManifestFile>,
+    #[serde(default)]
+    pub unprotected: BTreeMap<String, Value>,
+    pub signature: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ManifestFile {
+    pub filename: String,
+    #[serde(default = "crypt_mode_none")]
+    pub crypt_mode: String,
+    pub size: u64,
+    pub csum: String,
+}
+
+fn crypt_mode_none() -> String {
+    "none".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode(magic: [u8; 8], payload: &[u8]) -> Vec<u8> {
+        let iv_and_tag: &[u8] = match magic {
+            ENCRYPTED | ENCRYPTED_ZSTD => &[9; 32],
+            _ => &[],
+        };
+        let crc = crc32fast::hash(payload).to_le_bytes();
+        [&magic[..], &crc, iv_and_tag, payload].concat()
+    }
+
+    #[test]
+    fn checks_chunks() {
+        let data = vec![7; 100_000];
+        let digest = sha256(&data);
+        let plain = encode(PLAIN, &data);
+        let compressed = encode(PLAIN_ZSTD, &zstd::bulk::compress(&data, 1).unwrap());
+        for raw in [&plain, &compressed] {
+            check_chunk(raw, &digest, data.len(), false).unwrap();
+            assert!(check_chunk(raw, &digest, data.len(), true).is_err());
+            assert!(check_chunk(raw, &digest, data.len() - 1, false).is_err());
+            assert!(check_chunk(raw, &digest, data.len() + 1, false).is_err());
+            assert!(check_chunk(raw, &[0; 32], data.len(), false).is_err());
+            let mut damaged = raw.clone();
+            damaged[20] ^= 1;
+            assert!(check_chunk(&damaged, &digest, data.len(), false).is_err());
+        }
+
+        // The digest of encrypted data depends on the key, so it is not checked.
+        let encrypted = encode(ENCRYPTED, &data);
+        check_chunk(&encrypted, &[0; 32], data.len(), true).unwrap();
+        assert!(check_chunk(&encrypted, &[0; 32], data.len() - 1, true).is_err());
+        check_chunk(&encode(ENCRYPTED_ZSTD, &[0; 8]), &[0; 32], 100, true).unwrap();
+        assert!(Blob::parse(&encrypted[..43]).is_err());
+        assert!(Blob::parse(&encode([0; 8], &data)).is_err());
+        assert!(Blob::parse(&[]).is_err());
+    }
+
+    #[test]
+    fn limits_decompression() {
+        let bomb = encode(
+            PLAIN_ZSTD,
+            &zstd::bulk::compress(&vec![0; 50_000_000], 1).unwrap(),
+        );
+        assert!(Blob::parse(&bomb).unwrap().decode(1000).is_err());
+    }
+
+    #[test]
+    fn fixed_index() {
+        let size = FIXED_CHUNK_SIZE + 512;
+        let mut index = FixedIndex::with_capacity(0);
+        index.set(1, &[2; 32]);
+        index.set(0, &[1; 32]);
+        let (raw, checksum) = index.finish(size, [9; 16], 1000);
+        assert_eq!(raw.len(), 4096 + 64);
+        assert_eq!(raw[4096..], [[1; 32], [2; 32]].concat());
+        assert_eq!(checksum, sha256(&raw[4096..]));
+        check_fixed_index(&raw).unwrap();
+        for position in [0, 40, 67, 4096] {
+            let mut damaged = raw.clone();
+            damaged[position] ^= 0x80;
+            assert!(check_fixed_index(&damaged).is_err(), "{position}");
+        }
+        assert!(check_fixed_index(&raw[..4096 + 32]).is_err());
+        assert!(check_fixed_index(&raw[..100]).is_err());
+    }
+}

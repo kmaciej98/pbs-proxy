@@ -1,0 +1,252 @@
+#!/bin/sh
+# Backups and restores with the official client against the production image.
+# Needs the services from compose.test.yaml; started by scripts/test.sh.
+set -eu
+cd "$(dirname "$0")/.."
+
+compose="docker compose -f compose.test.yaml --profile client"
+image=/tmp/disk.img
+key=/tmp/key.json
+
+fail() {
+    echo "FAILED: $*" >&2
+    $compose logs --no-log-prefix --tail 30 "proxy-$target" >&2
+    exit 1
+}
+
+# Runs a command in the client container, connected to the proxy "$target".
+client() {
+    $compose exec -T \
+        -e PBS_REPOSITORY="$user@proxy-$target:backup" \
+        -e PBS_FINGERPRINT="$fingerprint" \
+        pbs-client "$@"
+}
+
+use() {
+    target=$1
+    user=$2
+    fingerprint=$($compose exec -T "proxy-$target" /usr/local/bin/pbs-proxy fingerprint)
+}
+
+# backup <id> <client options>
+backup() {
+    id=$1
+    shift
+    client proxmox-backup-client backup "drive-scsi0.img:$image" "qemu-server.conf:/etc/hostname" \
+        --backup-type vm --backup-id "$id" "$@"
+}
+
+# restore <snapshot> <client options>: restores the disk and compares it.
+restore() {
+    snapshot=$1
+    shift
+    client rm -f /tmp/restored.img
+    client proxmox-backup-client restore "$snapshot" drive-scsi0.img /tmp/restored.img "$@"
+    client cmp "$image" /tmp/restored.img || fail "$snapshot differs"
+    client sha256sum "$image" /tmp/restored.img
+    client rm /tmp/restored.img
+}
+
+# Prints the names of all backups of a machine, oldest first.
+snapshots() {
+    client proxmox-backup-client snapshot list --output-format json |
+        client jq -r --arg id "$1" '.[] | select(."backup-id" == $id)
+            | "vm/\(."backup-id")/\(."backup-time" | todate)"'
+}
+
+count() {
+    snapshots "$1" | wc -l
+}
+
+toxic() {
+    $compose exec -T toxiproxy /toxiproxy-cli "$@" >/dev/null
+}
+
+# Swallows all data between the proxy and its SFTP server.
+silence() {
+    toxic toxic add -n silent-up -t timeout -a timeout=0 -u "$target"
+    toxic toxic add -n silent-down -t timeout -a timeout=0 -d "$target"
+}
+
+unsilence() {
+    toxic toxic remove -n silent-up "$target"
+    toxic toxic remove -n silent-down "$target"
+}
+
+now_ms() {
+    date +%s%3N
+}
+
+# Fails if a command takes longer than a second.
+quick() {
+    start=$(now_ms)
+    "$@" >/dev/null || fail "$*"
+    elapsed=$(($(now_ms) - start))
+    echo "$elapsed ms: $*"
+    [ "$elapsed" -lt 1000 ] || fail "too slow"
+}
+
+wait_online() {
+    for _ in $(seq 30); do
+        case $($compose exec -T "proxy-$target" /usr/local/bin/pbs-proxy healthcheck) in
+            *'"online"'*) return ;;
+        esac
+        sleep 1
+    done
+    fail "the proxy did not reconnect"
+}
+
+# Peak memory of the proxy including its page cache, in MiB.
+peak_memory() {
+    container=$($compose ps -q "proxy-$target")
+    peak=$(cat /sys/fs/cgroup/docker/"$container"/memory.peak \
+        /sys/fs/cgroup/system.slice/docker-"$container".scope/memory.peak 2>/dev/null) ||
+        [ -n "$peak" ] || fail "cannot measure memory"
+    echo $((peak >> 20))
+}
+
+# Size of the data volume in KiB. The image has no shell of its own.
+data_size() {
+    docker run --rm --volumes-from "$($compose ps -q "proxy-$target")" \
+        --entrypoint du pbs-proxy-test-pbs-client -sk /data | cut -f1
+}
+
+client_setup() {
+    use openssh backup@pbs
+    client sh -ec "
+        # 200 MiB that cannot be compressed, empty space, text, and an odd end.
+        head -c 200M /dev/urandom > $image
+        truncate -s 260M $image
+        yes 'some text' | head -c 20M >> $image
+        head -c 1536 /dev/urandom >> $image
+        proxmox-backup-client key create $key --kdf none
+    "
+}
+
+echo "-- test data"
+client_setup
+client proxmox-backup-client version
+
+echo "-- benchmark, which uses a session without a backup"
+client proxmox-backup-client benchmark --output-format json-pretty | grep -A3 '"tls"'
+
+echo "-- wrong password"
+if client env PBS_PASSWORD=wrong PBS_PASSWORD_FILE= proxmox-backup-client status; then
+    fail "wrong password accepted"
+fi
+
+echo "-- 1: backup and restore, encrypted"
+wait_online
+before=$(data_size)
+backup 100 --keyfile "$key"
+restore "$(snapshots 100)" --keyfile "$key"
+client proxmox-backup-client snapshot list
+client proxmox-backup-client status
+after=$(data_size)
+
+echo "-- 13: disk and memory"
+echo "data volume: $before KiB before, $after KiB after, peak memory $(peak_memory) MiB"
+[ $((after - before)) -lt 8192 ] || fail "too much local data"
+
+echo "-- 1: unencrypted backups are refused by default"
+if backup 101; then
+    fail "unencrypted backup accepted"
+fi
+[ "$(count 101)" = 0 ] || fail "refused backup is listed"
+
+echo "-- 1: backup and restore, not encrypted, API token, plain SFTP"
+use sftpgo 'backup@pbs!test'
+wait_online
+backup 100
+restore "$(snapshots 100)"
+echo "-- the same data again"
+backup 100
+[ "$(count 100)" = 2 ] || fail "second backup is missing"
+restore "$(snapshots 100 | tail -1)"
+
+echo "-- 13: memory with a slow SFTP server"
+use openssh backup@pbs
+toxic toxic add -n slow -t bandwidth -a rate=4096 -u openssh
+client sh -c "head -c 200M /dev/urandom | dd of=$image conv=notrunc status=none"
+backup 102 --keyfile "$key"
+restore "$(snapshots 102)" --keyfile "$key"
+
+echo "-- 13: two backups and a restore at once"
+client sh -c "head -c 200M /dev/urandom | dd of=$image conv=notrunc status=none"
+backup 105 --keyfile "$key" &
+first=$!
+backup 106 --keyfile "$key" &
+second=$!
+client proxmox-backup-client restore "$(snapshots 102)" drive-scsi0.img - --keyfile "$key" |
+    wc -c
+wait "$first" || fail "first backup"
+wait "$second" || fail "second backup"
+toxic toxic remove -n slow openssh
+restore "$(snapshots 105)" --keyfile "$key"
+restore "$(snapshots 106)" --keyfile "$key"
+memory=$(peak_memory)
+echo "peak memory $memory MiB"
+[ "$memory" -lt 240 ] || fail "too much memory"
+
+echo "-- 3: the SFTP server goes silent during a backup"
+client sh -c "head -c 200M /dev/urandom | dd of=$image conv=notrunc status=none"
+toxic toxic add -n slow -t bandwidth -a rate=4096 -u openssh
+(
+    sleep 4
+    silence
+    now_ms > .testenv/silent
+) &
+if backup 103 --keyfile "$key"; then
+    fail "backup succeeded without a server"
+fi
+end=$(now_ms)
+wait
+elapsed=$((end - $(cat .testenv/silent)))
+echo "failed $elapsed ms after the server went silent"
+[ "$elapsed" -gt 0 ] || fail "the backup ended before the outage"
+[ "$elapsed" -lt 60000 ] || fail "too late"
+[ "$(count 103)" = 0 ] || fail "failed backup is listed"
+quick client proxmox-backup-client snapshot list
+unsilence
+toxic toxic remove -n slow openssh
+wait_online
+backup 103 --keyfile "$key"
+restore "$(snapshots 103)" --keyfile "$key"
+
+echo "-- 4: the SFTP server is away from the start"
+toxic toggle openssh
+$compose restart proxy-openssh
+sleep 2
+quick client proxmox-backup-client snapshot list
+quick client proxmox-backup-client status
+[ "$(count 100)" = 1 ] || fail "the list is incomplete"
+start=$(now_ms)
+if backup 104 --keyfile "$key"; then
+    fail "backup succeeded without a server"
+fi
+echo "failed after $(($(now_ms) - start)) ms"
+[ $(($(now_ms) - start)) -lt 5000 ] || fail "too slow"
+[ "$(count 104)" = 0 ] || fail "failed backup is listed"
+toxic toggle openssh
+wait_online
+silence
+$compose restart proxy-openssh
+sleep 1
+quick client proxmox-backup-client snapshot list
+start=$(now_ms)
+if backup 104 --keyfile "$key"; then
+    fail "backup succeeded without a server"
+fi
+echo "failed after $(($(now_ms) - start)) ms without any answer"
+[ $(($(now_ms) - start)) -lt 15000 ] || fail "too slow"
+unsilence
+wait_online
+backup 104 --keyfile "$key"
+restore "$(snapshots 104)" --keyfile "$key"
+
+echo "-- nothing left behind"
+for directory in /srv/sftp/data/pbs-proxy; do
+    left=$($compose exec -T sftp-openssh ls "$directory/.proxy/tmp")
+    [ -z "$left" ] || fail "temporary files: $left"
+done
+$compose exec -T sftp-openssh sh -c 'cd /srv/sftp/data/pbs-proxy && ls -a . vm/100 vm/100/*T*'

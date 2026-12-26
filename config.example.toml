@@ -1,0 +1,35 @@
+# Copy to config.toml. Every setting can also be given as an environment
+# variable: PBS_PROXY_DATASTORE, PBS_PROXY_SFTP__HOST and so on.
+# There, text that looks like a number needs extra quotes: '"1000"'.
+
+# Name of the datastore to enter in Proxmox VE.
+datastore = "backup"
+
+# Refuse backups that Proxmox VE did not encrypt.
+require_encryption = true
+
+# Total size to show in Proxmox VE, if the SFTP server does not report it or
+# if you have a quota.
+# capacity_bytes = 1_000_000_000_000
+
+[login]
+# A user name, or an API token such as "backup@pbs!pve".
+user = "backup@pbs"
+password_file = "/run/secrets/login_password"
+
+[sftp]
+host = "sftp.example.com"
+port = 22
+user = "backup"
+key_file = "/run/secrets/ssh_key"
+# From `ssh-keyscan -p 22 sftp.example.com`, without the host name. Compare the
+# fingerprint with the one published by your provider. May be a list.
+host_key = "ssh-ed25519 AAAA..."
+# Directory for the backups, created if missing. A path without a leading slash
+# starts in the login directory.
+path = "pbs-proxy"
+
+# Defaults, change them only if needed:
+# connections = 4
+# connect_timeout_secs = 10
+# request_timeout_secs = 30

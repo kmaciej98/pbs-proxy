@@ -3,101 +3,22 @@
 //! These tests need the services from `compose.test.yaml`; `scripts/test.sh`
 //! starts them. Each test uses its own Toxiproxy listener.
 
-use std::path::Path;
+mod common;
+
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use common::{KEYS, LIMIT, Link, SERVERS, host_key};
 use pbs_proxy::sftp::{Client, Config, Error};
-use russh::keys::PublicKey;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
-const SERVERS: [&str; 2] = ["sftp-openssh:22", "sftp-sftpgo:2022"];
-const TOXIPROXY: &str = "toxiproxy";
-const KEYS: &str = "/testenv";
 const CHUNK: usize = 4 * 1024 * 1024;
-const LIMIT: Duration = Duration::from_secs(3);
 /// Allowed overrun of a deadline on a busy machine.
 const MARGIN: Duration = Duration::from_secs(1);
 
-/// A Toxiproxy listener in front of one SFTP server.
-struct Link {
-    name: String,
-    port: u16,
-}
-
-impl Link {
-    async fn new(port: u16, upstream: &str) -> Result<Self> {
-        let name = format!("link-{port}");
-        let _ = toxiproxy("DELETE", &format!("/proxies/{name}"), "").await;
-        let body = format!(
-            r#"{{"name":"{name}","listen":"0.0.0.0:{port}","upstream":"{upstream}","enabled":true}}"#
-        );
-        toxiproxy("POST", "/proxies", &body).await?;
-        Ok(Self { name, port })
-    }
-
-    async fn toxic(&self, kind: &str, stream: &str, attributes: &str) -> Result<()> {
-        let body = format!(
-            r#"{{"name":"{kind}-{stream}","type":"{kind}","stream":"{stream}","attributes":{attributes}}}"#
-        );
-        toxiproxy("POST", &format!("/proxies/{}/toxics", self.name), &body).await
-    }
-
-    /// Swallows all data in both directions and keeps the connections open.
-    async fn silence(&self) -> Result<()> {
-        self.toxic("timeout", "upstream", r#"{"timeout":0}"#)
-            .await?;
-        self.toxic("timeout", "downstream", r#"{"timeout":0}"#)
-            .await
-    }
-
-    async fn restore(&self) -> Result<()> {
-        for stream in ["upstream", "downstream"] {
-            let path = format!("/proxies/{}/toxics/timeout-{stream}", self.name);
-            toxiproxy("DELETE", &path, "").await?;
-        }
-        Ok(())
-    }
-
-    /// Closes all connections and stops listening.
-    async fn cut(&self) -> Result<()> {
-        let path = format!("/proxies/{}", self.name);
-        toxiproxy("POST", &path, r#"{"enabled":false}"#).await
-    }
-
-    fn config(&self) -> Result<Config> {
-        Ok(Config {
-            host: TOXIPROXY.into(),
-            port: self.port,
-            user: "proxytest".into(),
-            key_file: format!("{KEYS}/client_key").into(),
-            host_keys: vec![host_key("host_key.pub")?],
-            connect_timeout: LIMIT,
-            request_timeout: LIMIT,
-            plain: false,
-        })
-    }
-}
-
-fn host_key(name: &str) -> Result<PublicKey> {
-    Ok(PublicKey::read_openssh_file(Path::new(&format!(
-        "{KEYS}/{name}"
-    )))?)
-}
-
-/// Minimal HTTP client for the Toxiproxy control API.
-async fn toxiproxy(method: &str, path: &str, body: &str) -> Result<()> {
-    let mut tcp = TcpStream::connect((TOXIPROXY, 8474)).await?;
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {TOXIPROXY}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    tcp.write_all(request.as_bytes()).await?;
-    let mut response = String::new();
-    tcp.read_to_string(&mut response).await?;
-    ensure!(response.starts_with("HTTP/1.1 2"), "{path}: {response}");
-    Ok(())
+/// Writes a file the way the repository does.
+async fn put(client: &Client, temp: &str, path: &str, data: &[u8]) -> Result<(), Error> {
+    client.write(temp, data).await?;
+    client.rename(temp, path).await
 }
 
 fn chunk(seed: u8) -> Vec<u8> {
@@ -125,21 +46,18 @@ async fn stores_and_reads_files() -> Result<()> {
             let (temp, path) = (format!("{dir}/temp"), format!("{dir}/file"));
             let data = chunk(1);
 
-            client.put(&temp, &path, &data).await?;
-            ensure!(client.get(&path, CHUNK as u64).await? == data);
-            // Storing the same chunk again is not an error.
-            client.put(&temp, &path, &data).await?;
+            put(&client, &temp, &path, &data).await?;
             ensure!(client.get(&path, CHUNK as u64).await? == data);
             ensure!(client.size(&temp).await.unwrap_err().is_not_found());
 
             // An odd size that ends in the middle of a block.
             let odd = &data[..100_001];
-            client.put(&temp, &format!("{dir}/odd"), odd).await?;
+            put(&client, &temp, &format!("{dir}/odd"), odd).await?;
             ensure!(client.get(&format!("{dir}/odd"), 200_000).await? == odd);
             let refused = client.get(&format!("{dir}/odd"), 100_000).await;
             ensure!(matches!(refused, Err(Error::TooLarge { .. })));
 
-            client.put(&temp, &format!("{dir}/empty"), b"").await?;
+            put(&client, &temp, &format!("{dir}/empty"), b"").await?;
             ensure!(client.get(&format!("{dir}/empty"), 1).await?.is_empty());
 
             for name in ["file", "odd", "empty"] {
@@ -159,7 +77,7 @@ async fn server_errors_keep_the_connection() -> Result<()> {
         let link = Link::new(21010 + index as u16, server).await?;
         let client = Client::connect(&link.config()?).await?;
         ensure!(client.get("missing", 1).await.unwrap_err().is_not_found());
-        let put = client.put("no-dir/temp", "no-dir/file", b"data").await;
+        let put = put(&client, "no-dir/temp", "no-dir/file", b"data").await;
         ensure!(put.unwrap_err().is_not_found());
         ensure!(client.is_alive());
         client.size(".").await?;
@@ -238,7 +156,7 @@ async fn silence_during_a_transfer_is_an_error() -> Result<()> {
             Ok::<_, anyhow::Error>(Instant::now())
         };
         let transfer = async {
-            let result = client.put("silent-temp", "silent-file", &data).await;
+            let result = put(&client, "silent-temp", "silent-file", &data).await;
             (result, Instant::now())
         };
         let (since, (result, failed)) = tokio::join!(silence, transfer);
@@ -271,7 +189,7 @@ async fn silence_during_a_read_is_an_error() -> Result<()> {
     let link = Link::new(21050, SERVERS[0]).await?;
     let config = link.config()?;
     let client = Client::connect(&config).await?;
-    client.put("read-temp", "read-file", &chunk(3)).await?;
+    put(&client, "read-temp", "read-file", &chunk(3)).await?;
     link.toxic("bandwidth", "downstream", r#"{"rate":1024}"#)
         .await?;
 
@@ -312,21 +230,28 @@ async fn closed_connection_is_reported_at_once() -> Result<()> {
     Ok(())
 }
 
-/// Slow is not dead: the transfer takes several times the request limit.
+/// Slow is not dead, even if a full pipeline takes longer than the request limit.
 #[tokio::test]
 #[ignore = "needs compose.test.yaml"]
 async fn slow_link_is_not_an_error() -> Result<()> {
     let link = Link::new(21070, SERVERS[0]).await?;
     let client = Client::connect(&link.config()?).await?;
-    link.toxic("bandwidth", "upstream", r#"{"rate":400}"#)
+    link.toxic("bandwidth", "upstream", r#"{"rate":80}"#)
         .await?;
+    link.toxic("bandwidth", "downstream", r#"{"rate":80}"#)
+        .await?;
+    let data = &chunk(4)[..1536 * 1024];
     let start = Instant::now();
-    client
-        .put("slow-temp", "slow-file", &chunk(4))
+    put(&client, "slow-temp", "slow-file", data)
         .await
-        .context("slow transfer")?;
-    println!("slow transfer took {:?}", start.elapsed());
-    ensure!(start.elapsed() > LIMIT * 2);
+        .context("slow write")?;
+    println!("slow write took {:?}", start.elapsed());
+    ensure!(start.elapsed() > LIMIT * 4);
+    let start = Instant::now();
+    let read = client.get("slow-file", CHUNK as u64).await;
+    ensure!(read.context("slow read")? == data);
+    println!("slow read took {:?}", start.elapsed());
+    ensure!(start.elapsed() > LIMIT * 4);
     client.remove("slow-file").await?;
     Ok(())
 }

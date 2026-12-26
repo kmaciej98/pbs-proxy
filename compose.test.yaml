@@ -34,19 +34,51 @@ services:
 
   toxiproxy:
     image: ghcr.io/shopify/toxiproxy:2.12.0
-    command: ["-host=0.0.0.0"]
-
-  upgrade-server:
-    image: rust:1-slim-trixie
-    profiles: [client]
-    command: ["/target/debug/examples/h2_upgrade_server", "0.0.0.0:8007", "/tmp"]
-    init: true
+    command: ["-host=0.0.0.0", "-config=/testenv/toxiproxy.json"]
     volumes:
-      - target:/target:ro
+      - ./.testenv:/testenv:ro
+
+  # The production image, once with defaults and once with everything optional
+  # turned off.
+  proxy-openssh:
+    <<: &proxy
+      image: pbs-proxy
+      build: .
+      profiles: [client]
+      read_only: true
+      tmpfs: ["/tmp:size=16m"]
+      cap_drop: [ALL]
+      security_opt: ["no-new-privileges:true"]
+      mem_limit: 256m
+      memswap_limit: 256m
+      volumes:
+        - ./.testenv:/testenv:ro
+    environment:
+      <<: &proxy-env
+        PBS_PROXY_CONFIG: /testenv/proxy.toml
+        PBS_PROXY_LOG: info,pbs_proxy=debug
+      PBS_PROXY_SFTP__PORT: "23001"
+
+  proxy-sftpgo:
+    <<: *proxy
+    environment:
+      <<: *proxy-env
+      PBS_PROXY_SFTP__PORT: "23002"
+      PBS_PROXY_SFTP__PLAIN: "true"
+      PBS_PROXY_SFTP__PATH: nested/dir
+      PBS_PROXY_REQUIRE_ENCRYPTION: "false"
+      PBS_PROXY_LOGIN__USER: backup@pbs!test
 
   pbs-client:
     build: tests/docker/pbs-client
     profiles: [client]
+    init: true
+    command: ["sleep", "infinity"]
+    environment:
+      PBS_PASSWORD_FILE: /testenv/password
+      XDG_RUNTIME_DIR: /tmp
+    volumes:
+      - ./.testenv:/testenv:ro
 
 # Build caches survive `down -v`; scripts/test.sh creates them.
 volumes:

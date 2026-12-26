@@ -116,7 +116,7 @@ fn upgrade(req: Request<Incoming>, ended: mpsc::UnboundedSender<bool>) -> Reply 
         Some(value) if value == READER_PROTOCOL => READER_PROTOCOL,
         _ => BACKUP_PROTOCOL,
     };
-    match session::accept(req, protocol, service_fn(echo)) {
+    match session::accept(req, protocol, 16, service_fn(echo)) {
         Ok((reply, session)) => {
             tokio::spawn(async move {
                 let _ = ended.send(session.await.is_ok());

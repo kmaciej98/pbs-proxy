@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::net::Shutdown;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -68,15 +69,16 @@ pub struct Config {
     pub plain: bool,
 }
 
+/// Print these with their source, e.g. as `{:#}` of an `anyhow::Error`.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("SFTP {op}: no response within {limit:?}")]
     Timeout { op: &'static str, limit: Duration },
-    #[error("SFTP connection failed: {0}")]
+    #[error("SFTP connection failed")]
     Connect(#[from] std::io::Error),
-    #[error("SSH error: {0}")]
+    #[error("SSH connection failed")]
     Ssh(#[from] russh::Error),
-    #[error("cannot load the SSH key: {0}")]
+    #[error("cannot load the SSH key")]
     Key(#[from] russh::keys::Error),
     #[error("no SSH host key configured")]
     NoHostKey,
@@ -88,7 +90,7 @@ pub enum Error {
     NoSftp,
     #[error("SFTP {op}: connection lost")]
     Disconnected { op: &'static str },
-    #[error("SFTP {op}: {source}")]
+    #[error("SFTP {op} failed")]
     Request { op: &'static str, source: SftpError },
     #[error("{path}: expected {expected} bytes, the server has {actual}")]
     Size {
@@ -101,6 +103,11 @@ pub enum Error {
 }
 
 impl Error {
+    /// The connection broke while in use. Trying again on a new one may help.
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self, Error::Disconnected { .. })
+    }
+
     pub fn is_not_found(&self) -> bool {
         matches!(
             self,
@@ -118,13 +125,18 @@ pub struct Features {
     pub posix_rename: bool,
     pub fsync: bool,
     pub statvfs: bool,
-    pub limits: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Space {
     pub total: u64,
     pub available: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
 }
 
 pub struct Client {
@@ -202,8 +214,10 @@ impl Client {
         }
 
         let sftp_config = russh_sftp::client::Config {
-            // Backstop only, the real limit is enforced in `request`.
-            request_timeout_secs: config.request_timeout.as_secs() + 5,
+            // The library counts from sending a request, not from the last sign
+            // of life, so on a slow link it would give up on a full pipeline.
+            // The real limit is enforced in `deadline`.
+            request_timeout_secs: config.request_timeout.as_secs() * (PIPELINE as u64 + 1),
             ..Default::default()
         };
         let sftp = RawSftpSession::new_with_config(channel.into_stream(), sftp_config);
@@ -218,7 +232,6 @@ impl Client {
             posix_rename: has(extensions::POSIX_RENAME),
             fsync: has(extensions::FSYNC),
             statvfs: has(extensions::STATVFS),
-            limits: has(extensions::LIMITS),
         };
         if !features.fsync {
             warn!("the SFTP server cannot confirm that data reached its disk (no fsync)");
@@ -242,45 +255,35 @@ impl Client {
         !self.socket.is_closed() && !self.ssh.is_closed()
     }
 
-    /// Stores `data` as `path`.
-    ///
-    /// The data goes to `temp` first and is renamed after its size was checked,
-    /// so `path` is never incomplete. An existing file of the same size counts
-    /// as success, which is only valid for content-addressed files.
-    pub async fn put(&self, temp: &str, path: &str, data: &[u8]) -> Result<()> {
-        let result = self.put_inner(temp, path, data).await;
-        if result.is_err() && self.is_alive() {
-            // Best effort, the original error is what matters.
-            let _ = self.remove(temp).await;
-        }
-        result
+    /// Writes a file and checks that the server has all of it. The file is
+    /// incomplete until this returns, so write to a temporary name.
+    pub async fn write(&self, path: &str, data: &[u8]) -> Result<()> {
+        let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
+        self.write_with(path, data, flags).await
     }
 
-    async fn put_inner(&self, temp: &str, path: &str, data: &[u8]) -> Result<()> {
-        let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
-        let handle = self.open(temp, flags).await?;
+    /// Like `write`, but fails if the file exists.
+    pub async fn write_new(&self, path: &str, data: &[u8]) -> Result<()> {
+        let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+        self.write_with(path, data, flags).await
+    }
+
+    async fn write_with(&self, path: &str, data: &[u8], flags: OpenFlags) -> Result<()> {
+        let handle = self.open(path, flags).await?;
         let written = self.write_all(&handle, data).await;
         let closed = self.close(handle).await;
         written.and(closed)?;
 
         let expected = data.len() as u64;
-        let actual = self.size(temp).await?;
+        let actual = self.size(path).await?;
         if actual != expected {
             return Err(Error::Size {
-                path: temp.to_string(),
+                path: path.to_string(),
                 expected,
                 actual,
             });
         }
-
-        let Err(err) = self.rename(temp, path).await else {
-            return Ok(());
-        };
-        // Plain SFTP v3 refuses to replace an existing file.
-        if self.is_alive() && self.size(path).await.ok() == Some(expected) {
-            return self.remove(temp).await;
-        }
-        Err(err)
+        Ok(())
     }
 
     /// Reads a whole file, refusing files larger than `limit`.
@@ -296,6 +299,39 @@ impl Client {
     pub async fn size(&self, path: &str) -> Result<u64> {
         let attrs = self.request("stat", self.sftp.stat(path)).await?.attrs;
         Ok(attrs.size.unwrap_or(0))
+    }
+
+    /// Names of all files and directories in `path`, without `.` and `..`.
+    pub async fn list(&self, path: &str) -> Result<Vec<Entry>> {
+        let handle = self
+            .request("opendir", self.sftp.opendir(path))
+            .await?
+            .handle;
+        let entries = self.read_dir(&handle).await;
+        let closed = self.close(handle).await;
+        let entries = entries?;
+        closed?;
+        Ok(entries)
+    }
+
+    async fn read_dir(&self, handle: &SftpHandle) -> Result<Vec<Entry>> {
+        let mut entries = Vec::new();
+        loop {
+            let read = self.sftp.readdir(handle.clone());
+            match self.request("readdir", read).await {
+                Ok(names) => entries.extend(names.files.into_iter().map(|file| Entry {
+                    is_dir: file.attrs.file_type().is_dir(),
+                    name: file.filename.to_string(),
+                })),
+                Err(Error::Request {
+                    source: SftpError::Status(status),
+                    ..
+                }) if status.status_code == StatusCode::Eof => break,
+                Err(err) => return Err(err),
+            }
+        }
+        entries.retain(|entry| entry.name != "." && entry.name != "..");
+        Ok(entries)
     }
 
     pub async fn create_dir(&self, path: &str) -> Result<()> {
@@ -387,19 +423,18 @@ impl Client {
             let len = (size - offset).min(BLOCK_SIZE as u64) as usize;
             self.read_block(handle, path, offset, len)
         });
-        stream::iter(blocks)
-            .buffered(PIPELINE)
-            .try_fold(
-                Vec::with_capacity(size as usize),
-                |mut data, block| async move {
-                    data.extend_from_slice(&block);
-                    Ok(data)
-                },
-            )
-            .await
+        let mut blocks = pin!(stream::iter(blocks).buffered(PIPELINE));
+        let mut data = Vec::with_capacity(size as usize);
+        // As with writes, the deadline applies to each block and not to the
+        // whole pipeline.
+        while let Some(block) = self.deadline("read", blocks.try_next()).await? {
+            data.extend_from_slice(&block);
+        }
+        Ok(data)
     }
 
-    /// Reads exactly `len` bytes; servers may return less per request.
+    /// Reads exactly `len` bytes; servers may return less per request. The
+    /// caller sets the deadline.
     async fn read_block(
         &self,
         handle: &SftpHandle,
@@ -411,14 +446,12 @@ impl Client {
         while block.len() < len {
             let position = offset + block.len() as u64;
             let missing = (len - block.len()) as u32;
-            let read = self.sftp.read(handle.clone(), position, missing);
-            let data = match self.request("read", read).await {
+            let data = match self.sftp.read(handle.clone(), position, missing).await {
                 Ok(reply) => reply.data,
-                Err(Error::Request {
-                    source: SftpError::Status(status),
-                    ..
-                }) if status.status_code == StatusCode::Eof => Vec::new(),
-                Err(err) => return Err(err),
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                    Vec::new()
+                }
+                Err(err) => return Err(self.failure("read", err)),
             };
             if data.is_empty() || data.len() > missing as usize {
                 return Err(Error::Size {
@@ -438,10 +471,19 @@ impl Client {
         op: &'static str,
         request: impl Future<Output = Result<T, SftpError>>,
     ) -> Result<T> {
+        let request = async { request.await.map_err(|err| self.failure(op, err)) };
+        self.deadline(op, request).await
+    }
+
+    /// Gives up on the connection if `step` takes too long.
+    async fn deadline<T>(
+        &self,
+        op: &'static str,
+        step: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         let limit = self.request_timeout;
-        match timeout(limit, request).await {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(err)) => Err(self.failure(op, err)),
+        match timeout(limit, step).await {
+            Ok(result) => result,
             // Another request may have closed the connection in the meantime.
             Err(_) if self.socket.is_closed() => Err(Error::Disconnected { op }),
             Err(_) => {

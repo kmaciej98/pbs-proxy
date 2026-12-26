@@ -6,7 +6,9 @@ backups on any SFTP server.
 > **Unofficial project.** Not affiliated with, endorsed by or supported by
 > Proxmox Server Solutions GmbH.
 
-> **Status: early experiment.** It cannot store backups yet. Do not use it.
+> **Status: early development.** Full backups and restores of VM disks work in
+> tests. Containers, incremental backups, deleting backups and freeing space do
+> not work yet. Do not rely on it, and keep your regular backups.
 
 ## Goals
 
@@ -16,6 +18,68 @@ backups on any SFTP server.
 - Backups are encrypted by Proxmox VE before they reach the proxy.
 - Chunks are streamed to the SFTP server and never stored locally.
 
+## Setup
+
+Requires Docker with the Compose plugin and an SFTP account that accepts an SSH
+key.
+
+1. Create the configuration and the secrets. The container runs as user 65532,
+   which must be able to read them.
+
+   ```bash
+   cp config.example.toml config.toml
+   mkdir secrets
+   ssh-keygen -t ed25519 -N "" -C pbs-proxy -f secrets/ssh_key
+   openssl rand -hex 24 > secrets/login_password
+   chown -R 65532:65532 secrets && chmod 700 secrets
+   ```
+
+2. Add `secrets/ssh_key.pub` to the SFTP account and fill in `config.toml`.
+   The host key is mandatory; compare it with what your provider publishes.
+
+3. Start the proxy and print the fingerprint of its certificate.
+
+   ```bash
+   docker compose up -d --build
+   docker compose exec pbs-proxy /usr/local/bin/pbs-proxy fingerprint
+   docker compose logs
+   ```
+
+4. In Proxmox VE, add a storage of the type *Proxmox Backup Server* with the
+   user, password, datastore and fingerprint from above. Create an encryption
+   key in the same dialog and **keep a copy of it somewhere else**.
+
+Turn on *fleecing* in the backup job. Without it, writes of the running VM have
+to wait for the SFTP server.
+
+### Encryption
+
+Proxmox VE encrypts the backups; the proxy never sees the key and refuses
+unencrypted backups by default. What stays readable on the SFTP server are VM
+numbers, dates, sizes, file names and notes. **Without the key, nothing can be
+restored.**
+
+### If the SFTP server is away
+
+Lists and status keep working from a local index. New backups fail within seconds,
+running ones after 30 seconds without a response. The proxy reconnects by
+itself.
+
+### Messages that block backups
+
+- *another installation of pbs-proxy uses this repository*: only one proxy may
+  write to a repository. If the other one is gone for good, delete the file
+  `.proxy/lock` in the repository.
+- *the repository and the local index do not match*, *the local index knows
+  nothing about*: the data directory or the SFTP side was replaced or restored
+  from an older copy. Rebuilding the index is not implemented yet; use another
+  `sftp.path` for now.
+
+### Limits
+
+Disk images up to 8 TiB. The proxy trusts that the SFTP server keeps what it has
+confirmed; checking all stored chunks is not implemented yet.
+
 ## Development
 
 Requires Docker with the Compose plugin:
@@ -23,3 +87,6 @@ Requires Docker with the Compose plugin:
 ```bash
 scripts/test.sh
 ```
+
+It runs the unit tests, integration tests against two different SFTP servers
+with simulated outages, and backups with the official `proxmox-backup-client`.

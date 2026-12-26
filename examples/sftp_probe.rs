@@ -1,4 +1,4 @@
-//! Stage 0 experiment: checks what an SFTP server supports and how the client
+//! Checks what an SFTP server supports and how the client
 //! behaves when the server goes silent.
 //!
 //! Configured with `SFTP_HOST`, `SFTP_PORT`, `SFTP_USER`, `SFTP_KEY` (private
@@ -50,22 +50,20 @@ async fn main() -> Result<()> {
     for index in 0..blocks {
         data[..8].copy_from_slice(&(index as u64).to_le_bytes());
         let start = Instant::now();
-        if let Err(err) = client.put(&temp, &path, &data).await {
+        if let Err(err) = client.write(&temp, &data).await {
             println!("block {index} failed after {:?}: {err}", start.elapsed());
             return Err(err.into());
         }
         println!("block {index} written in {:?}", start.elapsed());
     }
 
+    client.rename(&temp, &path).await?;
+
     let start = Instant::now();
     let read = client.get(&path, BLOCK as u64).await?;
     println!("last block read in {:?}", start.elapsed());
     client.remove(&path).await?;
-    // Without posix-rename an existing file is kept, so compare the rest only.
-    ensure!(
-        read.len() == BLOCK && read[8..] == data[8..],
-        "data differs"
-    );
+    ensure!(read == data, "data differs");
     println!("OK");
     Ok(())
 }
