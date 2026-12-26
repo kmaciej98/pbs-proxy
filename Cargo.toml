@@ -17,6 +17,7 @@ hex = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1.13", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 percent-encoding = "2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rusqlite = { version = "0.44", features = ["bundled"] }

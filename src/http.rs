@@ -10,13 +10,16 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Request, Response, StatusCode};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::server::Reply;
 
 /// Longest pause within a request body. A client that vanished must not hold
 /// memory forever.
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Notes are the longest.
+const MAX_PARAMS: usize = 256 * 1024;
 
 pub type Params = HashMap<String, String>;
 
@@ -83,7 +86,7 @@ pub fn query_params<B>(req: &Request<B>) -> Params {
     parse_form(req.uri().query().unwrap_or_default().as_bytes())
 }
 
-pub fn parse_form(data: &[u8]) -> Params {
+fn parse_form(data: &[u8]) -> Params {
     form_urlencoded::parse(data).into_owned().collect()
 }
 
@@ -100,6 +103,41 @@ pub fn number<T: std::str::FromStr>(params: &Params, name: &str) -> Result<T> {
         Ok(number) => Ok(number),
         Err(_) => bail!("invalid number {name}={value:?}"),
     }
+}
+
+/// Like other servers do.
+pub fn flag(params: &Params, name: &str) -> Result<bool> {
+    match params.get(name).map(String::as_str) {
+        None | Some("0" | "false" | "no" | "off") => Ok(false),
+        Some("1" | "true" | "yes" | "on") => Ok(true),
+        Some(other) => bail!("invalid value {name}={other:?}"),
+    }
+}
+
+/// Reads the parameters of a request from its address and its body, which holds
+/// a form or a JSON object.
+pub async fn read_params(mut req: Request<Incoming>) -> Result<Params> {
+    let mut params = query_params(&req);
+    let is_json = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    let body = read_body(req.body_mut(), 0, MAX_PARAMS).await?;
+    if is_json && !body.is_empty() {
+        let body: Map<String, Value> = serde_json::from_slice(&body).context("invalid JSON")?;
+        for (name, value) in body {
+            let value = match value {
+                Value::Null => continue,
+                Value::String(text) => text,
+                other => other.to_string(),
+            };
+            params.insert(name, value);
+        }
+    } else {
+        params.extend(parse_form(&body));
+    }
+    Ok(params)
 }
 
 /// Reads a body of at most `limit` bytes. `expected` avoids copying it around

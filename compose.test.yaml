@@ -21,6 +21,8 @@ services:
     build: tests/docker/openssh
     volumes:
       - ./.testenv:/testenv:ro
+    # A disk that is easy to fill.
+    tmpfs: ["/srv/sftp/data/small:size=96m,mode=1777"]
 
   sftp-sftpgo:
     image: drakkan/sftpgo:v2.8-alpine
@@ -68,6 +70,15 @@ services:
       PBS_PROXY_SFTP__PATH: nested/dir
       PBS_PROXY_REQUIRE_ENCRYPTION: "false"
       PBS_PROXY_LOGIN__USER: backup@pbs!test
+      TZ: Europe/Berlin
+
+  # Its repository is on the small disk.
+  proxy-small:
+    <<: *proxy
+    environment:
+      <<: *proxy-env
+      PBS_PROXY_SFTP__PORT: "23001"
+      PBS_PROXY_SFTP__PATH: small/pbs-proxy
 
   pbs-client:
     build: tests/docker/pbs-client

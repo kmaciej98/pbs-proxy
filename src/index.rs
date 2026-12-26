@@ -14,22 +14,25 @@ use crate::format::Digest;
 use crate::sftp::Space;
 use crate::snapshot::{Group, Snapshot};
 
-const SCHEMA_VERSION: i64 = 1;
-const SCHEMA: &str = "
-    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
-    CREATE TABLE chunks (digest BLOB PRIMARY KEY, size INTEGER NOT NULL) WITHOUT ROWID;
-    CREATE TABLE snapshots (
-        kind TEXT NOT NULL,
-        id TEXT NOT NULL,
-        time INTEGER NOT NULL,
-        owner TEXT NOT NULL,
-        manifest BLOB NOT NULL,
-        manifest_size INTEGER NOT NULL,
-        complete INTEGER NOT NULL,
-        PRIMARY KEY (kind, id, time)
-    ) WITHOUT ROWID;
-    PRAGMA user_version = 1;
-";
+/// Each step leads to the next schema version. Never change one that was
+/// released, add another.
+const MIGRATIONS: [&str; 2] = [
+    "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+     CREATE TABLE chunks (digest BLOB PRIMARY KEY, size INTEGER NOT NULL) WITHOUT ROWID;
+     CREATE TABLE snapshots (
+         kind TEXT NOT NULL,
+         id TEXT NOT NULL,
+         time INTEGER NOT NULL,
+         owner TEXT NOT NULL,
+         manifest BLOB NOT NULL,
+         manifest_size INTEGER NOT NULL,
+         complete INTEGER NOT NULL,
+         PRIMARY KEY (kind, id, time)
+     ) WITHOUT ROWID;",
+    "ALTER TABLE snapshots RENAME COLUMN complete TO state;
+     ALTER TABLE snapshots ADD COLUMN protected INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE snapshots ADD COLUMN has_log INTEGER NOT NULL DEFAULT 0;",
+];
 
 #[derive(Clone)]
 pub struct Index {
@@ -58,6 +61,20 @@ pub struct Entry {
     pub manifest: Vec<u8>,
     /// Size of `index.json.blob`.
     pub manifest_size: u64,
+    pub protected: bool,
+    pub has_log: bool,
+}
+
+/// Anything but `Complete` means that the server is being changed. What is
+/// really there has to be looked up if that was interrupted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// A new backup about to appear. Not listed yet.
+    Announced = 0,
+    Complete = 1,
+    /// Notes, protection or log are being changed.
+    Changing = 2,
+    Deleting = 3,
 }
 
 impl Index {
@@ -71,14 +88,16 @@ impl Index {
              PRAGMA journal_size_limit = 16777216;
              PRAGMA busy_timeout = 5000;",
         )?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version == 0 {
-            db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?;
-        } else {
-            ensure!(
-                version == SCHEMA_VERSION,
-                "{path:?} was created by another version of pbs-proxy"
-            );
+        let version: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let version = version as usize;
+        ensure!(
+            version <= MIGRATIONS.len(),
+            "{path:?} was created by a newer version of pbs-proxy"
+        );
+        for (number, step) in (1..).zip(MIGRATIONS).skip(version) {
+            db.execute_batch(&format!(
+                "BEGIN; {step} PRAGMA user_version = {number}; COMMIT;"
+            ))?;
         }
         let used: i64 = db.query_row("SELECT coalesce(sum(size), 0) FROM chunks", [], |row| {
             row.get(0)
@@ -211,11 +230,11 @@ impl Index {
     }
 
     /// Announces a backup that is about to appear on the server. It stays
-    /// hidden until `complete_snapshot`.
+    /// hidden until `save_snapshot`.
     pub async fn announce_snapshot(&self, entry: Entry) -> Result<()> {
         self.durable(move |db| {
             db.execute(
-                "INSERT INTO snapshots VALUES (?, ?, ?, ?, ?, ?, 0)",
+                "INSERT INTO snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     entry.snapshot.group.kind,
                     entry.snapshot.group.id,
@@ -223,6 +242,9 @@ impl Index {
                     entry.owner,
                     entry.manifest,
                     entry.manifest_size as i64,
+                    State::Announced as i64,
+                    entry.protected,
+                    entry.has_log,
                 ],
             )?;
             Ok(())
@@ -230,11 +252,17 @@ impl Index {
         .await
     }
 
-    pub async fn complete_snapshot(&self, snapshot: Snapshot) -> Result<()> {
+    /// Announces a change to a backup.
+    pub async fn set_state(&self, snapshot: Snapshot, state: State) -> Result<()> {
         self.durable(move |db| {
             let changed = db.execute(
-                "UPDATE snapshots SET complete = 1 WHERE kind = ? AND id = ? AND time = ?",
-                params![snapshot.group.kind, snapshot.group.id, snapshot.time],
+                "UPDATE snapshots SET state = ? WHERE kind = ? AND id = ? AND time = ?",
+                params![
+                    state as i64,
+                    snapshot.group.kind,
+                    snapshot.group.id,
+                    snapshot.time
+                ],
             )?;
             ensure!(changed == 1, "{snapshot} is missing");
             Ok(())
@@ -242,43 +270,88 @@ impl Index {
         .await
     }
 
-    /// Forgets an announced backup that never made it to the server.
-    pub async fn drop_announced(&self, snapshot: Snapshot) -> Result<()> {
+    /// Records what the server has. This ends all announcements.
+    pub async fn save_snapshot(&self, entry: Entry) -> Result<()> {
+        self.durable(move |db| {
+            let changed = db.execute(
+                "UPDATE snapshots
+                 SET manifest = ?, manifest_size = ?, protected = ?, has_log = ?, state = ?
+                 WHERE kind = ? AND id = ? AND time = ?",
+                params![
+                    entry.manifest,
+                    entry.manifest_size as i64,
+                    entry.protected,
+                    entry.has_log,
+                    State::Complete as i64,
+                    entry.snapshot.group.kind,
+                    entry.snapshot.group.id,
+                    entry.snapshot.time,
+                ],
+            )?;
+            ensure!(changed == 1, "{} is missing", entry.snapshot);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Forgets a backup that never made it to the server or was deleted there.
+    pub async fn forget_snapshot(&self, snapshot: Snapshot) -> Result<()> {
         self.durable(move |db| {
             db.execute(
                 "DELETE FROM snapshots
-                 WHERE kind = ? AND id = ? AND time = ? AND complete = 0",
-                params![snapshot.group.kind, snapshot.group.id, snapshot.time],
+                 WHERE kind = ? AND id = ? AND time = ? AND state IN (?, ?)",
+                params![
+                    snapshot.group.kind,
+                    snapshot.group.id,
+                    snapshot.time,
+                    State::Announced as i64,
+                    State::Deleting as i64
+                ],
             )?;
             Ok(())
         })
         .await
     }
 
-    /// Backups whose `finish` was interrupted.
-    pub async fn announced(&self) -> Result<Vec<Entry>> {
-        self.entries(false, None, None).await
+    /// Backups with an interrupted change.
+    pub async fn unsettled(&self) -> Result<Vec<(Entry, State)>> {
+        let mut entries = self.entries(None, None).await?;
+        entries.retain(|(_, state)| *state != State::Complete);
+        Ok(entries)
     }
 
-    /// Complete backups, optionally of one type or ID.
+    /// All backups to show, optionally of one type or ID, sorted by time within
+    /// each group.
     pub async fn snapshots(&self, kind: Option<String>, id: Option<String>) -> Result<Vec<Entry>> {
-        self.entries(true, kind, id).await
+        let entries = self.entries(kind, id).await?;
+        let listed = entries
+            .into_iter()
+            .filter(|(_, state)| *state != State::Announced);
+        Ok(listed.map(|(entry, _)| entry).collect())
+    }
+
+    pub async fn snapshot(&self, snapshot: &Snapshot) -> Result<Option<Entry>> {
+        let group = snapshot.group.clone();
+        let entries = self.snapshots(Some(group.kind), Some(group.id)).await?;
+        Ok(entries
+            .into_iter()
+            .find(|entry| entry.snapshot == *snapshot))
     }
 
     async fn entries(
         &self,
-        complete: bool,
         kind: Option<String>,
         id: Option<String>,
-    ) -> Result<Vec<Entry>> {
+    ) -> Result<Vec<(Entry, State)>> {
         self.call(move |db| {
             let mut query = db.prepare_cached(
-                "SELECT kind, id, time, owner, manifest, manifest_size FROM snapshots
-                 WHERE complete = ?1 AND kind = coalesce(?2, kind) AND id = coalesce(?3, id)
+                "SELECT kind, id, time, owner, manifest, manifest_size, state, protected, has_log
+                 FROM snapshots
+                 WHERE kind = coalesce(?1, kind) AND id = coalesce(?2, id)
                  ORDER BY kind, id, time",
             )?;
-            let rows = query.query_map(params![complete, kind, id], |row| {
-                Ok(Entry {
+            let rows = query.query_map(params![kind, id], |row| {
+                let entry = Entry {
                     snapshot: Snapshot {
                         group: Group {
                             kind: row.get(0)?,
@@ -289,7 +362,17 @@ impl Index {
                     owner: row.get(3)?,
                     manifest: row.get(4)?,
                     manifest_size: row.get::<_, i64>(5)? as u64,
-                })
+                    protected: row.get(7)?,
+                    has_log: row.get(8)?,
+                };
+                let state = match row.get(6)? {
+                    0 => State::Announced,
+                    1 => State::Complete,
+                    2 => State::Changing,
+                    3 => State::Deleting,
+                    other => return Err(rusqlite::Error::IntegralValueOutOfRange(6, other)),
+                };
+                Ok((entry, state))
             })?;
             Ok(rows.collect::<Result<_, _>>()?)
         })
@@ -323,6 +406,8 @@ mod tests {
             owner: "backup@pbs".into(),
             manifest: b"{}".to_vec(),
             manifest_size: 14,
+            protected: false,
+            has_log: false,
         }
     }
 
@@ -343,10 +428,7 @@ mod tests {
         index.set_marker(marker.clone()).await.unwrap();
         index.announce_snapshot(entry("100", 1)).await.unwrap();
         index.announce_snapshot(entry("100", 2)).await.unwrap();
-        index
-            .complete_snapshot(entry("100", 1).snapshot)
-            .await
-            .unwrap();
+        index.save_snapshot(entry("100", 1)).await.unwrap();
         drop(index);
 
         let index = Index::open(&path).unwrap();
@@ -361,17 +443,76 @@ mod tests {
         assert_eq!(list[0].snapshot, entry("100", 1).snapshot);
         let none = index.snapshots(Some("ct".into()), None).await.unwrap();
         assert!(none.is_empty());
-        let announced = index.announced().await.unwrap();
-        assert_eq!(announced.len(), 1);
-        assert_eq!(announced[0].snapshot, entry("100", 2).snapshot);
+        let unsettled = index.unsettled().await.unwrap();
+        assert_eq!(unsettled.len(), 1);
+        assert_eq!(unsettled[0].0.snapshot, entry("100", 2).snapshot);
+        assert_eq!(unsettled[0].1, State::Announced);
         // Complete backups are never dropped this way.
         for time in [1, 2] {
             index
-                .drop_announced(entry("100", time).snapshot)
+                .forget_snapshot(entry("100", time).snapshot)
                 .await
                 .unwrap();
         }
         assert_eq!(index.snapshots(None, None).await.unwrap().len(), 1);
-        assert!(index.announced().await.unwrap().is_empty());
+        assert!(index.unsettled().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn changes_are_announced() {
+        let index = Index::open(Path::new(":memory:")).unwrap();
+        let snapshot = entry("100", 1).snapshot;
+        index.announce_snapshot(entry("100", 1)).await.unwrap();
+        assert!(index.snapshot(&snapshot).await.unwrap().is_none());
+        index.save_snapshot(entry("100", 1)).await.unwrap();
+
+        // The backup stays on the list while it is being changed.
+        let changed = Entry {
+            protected: true,
+            has_log: true,
+            manifest: b"[]".to_vec(),
+            ..entry("100", 1)
+        };
+        index
+            .set_state(snapshot.clone(), State::Changing)
+            .await
+            .unwrap();
+        assert!(index.snapshot(&snapshot).await.unwrap().is_some());
+        assert_eq!(index.unsettled().await.unwrap()[0].1, State::Changing);
+        index.save_snapshot(changed).await.unwrap();
+        let saved = index.snapshot(&snapshot).await.unwrap().unwrap();
+        assert!(saved.protected && saved.has_log && saved.manifest == b"[]");
+
+        index
+            .set_state(snapshot.clone(), State::Deleting)
+            .await
+            .unwrap();
+        index.forget_snapshot(snapshot.clone()).await.unwrap();
+        assert!(index.snapshot(&snapshot).await.unwrap().is_none());
+        assert!(index.set_state(snapshot, State::Changing).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn upgrades_older_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(&format!(
+            "{} INSERT INTO snapshots VALUES ('vm', '100', 1, 'backup@pbs', x'7b7d', 14, 1);
+             PRAGMA user_version = 1;",
+            MIGRATIONS[0]
+        ))
+        .unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let index = Index::open(&path).unwrap();
+            let list = index.snapshots(None, None).await.unwrap();
+            assert_eq!(list.len(), 1);
+            assert!(!list[0].protected && !list[0].has_log);
+        }
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA user_version = 99").unwrap();
+        drop(db);
+        assert!(Index::open(&path).is_err());
     }
 }

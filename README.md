@@ -6,9 +6,10 @@ backups on any SFTP server.
 > **Unofficial project.** Not affiliated with, endorsed by or supported by
 > Proxmox Server Solutions GmbH.
 
-> **Status: early development.** Full backups and restores of VM disks work in
-> tests. Containers, incremental backups, deleting backups and freeing space do
-> not work yet. Do not rely on it, and keep your regular backups.
+> **Status: early development.** Full backups and restores of VMs and containers
+> work in tests, as do notes, protection and retention. Incremental backups,
+> restoring single files and freeing space do not work yet. Do not rely on it,
+> and keep your regular backups.
 
 ## Goals
 
@@ -59,11 +60,21 @@ unencrypted backups by default. What stays readable on the SFTP server are VM
 numbers, dates, sizes, file names and notes. **Without the key, nothing can be
 restored.**
 
+### Deleting and retention
+
+Retention rules of Proxmox VE (*keep-last* and so on) are applied by the proxy,
+in its own time zone. Set `TZ`, for example `TZ=Europe/Berlin` in the file `.env`
+next to `compose.yaml`; the default is UTC. Protected backups and those being
+restored are never deleted.
+
+Deleting a backup does not free any space yet: its chunks may belong to other
+backups, and removing unused ones is not implemented.
+
 ### If the SFTP server is away
 
-Lists and status keep working from a local index. New backups fail within seconds,
-running ones after 30 seconds without a response. The proxy reconnects by
-itself.
+Lists and status keep working from a local index. New backups and changes fail
+within seconds, running ones after 30 seconds without a response. The proxy
+reconnects by itself.
 
 ### Messages that block backups
 
@@ -77,7 +88,7 @@ itself.
 
 ### Limits
 
-Disk images up to 8 TiB. The proxy trusts that the SFTP server keeps what it has
+Disk images up to 8 TiB, containers up to about 6 TiB. The proxy trusts that the SFTP server keeps what it has
 confirmed; checking all stored chunks is not implemented yet.
 
 ## Development

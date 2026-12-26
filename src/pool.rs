@@ -13,25 +13,38 @@ const MAX_IDLE: Duration = Duration::from_secs(60);
 
 pub struct Pool {
     config: Config,
-    permits: Semaphore,
+    data: Semaphore,
+    control: Semaphore,
     idle: Mutex<Vec<(Client, Instant)>>,
 }
 
 impl Pool {
+    /// Uses up to `connections` for data and one more for everything else.
     pub fn new(config: Config, connections: usize) -> Self {
         Self {
             config,
-            permits: Semaphore::new(connections),
+            data: Semaphore::new(connections),
+            control: Semaphore::new(1),
             idle: Mutex::new(Vec::new()),
         }
     }
 
-    /// Waits for a free connection or opens one.
+    /// Waits for a free connection for data, or opens one.
     ///
     /// The wait has no limit of its own: whoever holds a connection fails or
     /// makes progress within the request timeout.
     pub async fn get(&self) -> Result<Lease<'_>> {
-        let permit = self.permits.acquire().await.expect("never closed");
+        self.lease(&self.data).await
+    }
+
+    /// The connection for short operations. Behind the chunks of a running
+    /// backup they would wait longer than Proxmox VE does.
+    pub async fn control(&self) -> Result<Lease<'_>> {
+        self.lease(&self.control).await
+    }
+
+    async fn lease<'a>(&'a self, permits: &'a Semaphore) -> Result<Lease<'a>> {
+        let permit = permits.acquire().await.expect("never closed");
         let client = match self.take_idle() {
             Some(client) => client,
             None => Client::connect(&self.config).await?,

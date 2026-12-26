@@ -8,8 +8,8 @@ use hyper::body::Incoming;
 use hyper::{Method, Request};
 use tracing::warn;
 
-use crate::api::App;
-use crate::format::{MAX_INDEX_SIZE, check_fixed_index, parse_digest};
+use crate::api::{App, ReadGuard};
+use crate::format::{MAX_INDEX_SIZE, check_index, parse_digest};
 use crate::http::{ApiError, ApiResult, Params, param, query_params, reply_binary};
 use crate::server::Reply;
 use crate::snapshot::{Snapshot, check_file_name};
@@ -17,11 +17,17 @@ use crate::snapshot::{Snapshot, check_file_name};
 pub struct Reader {
     app: Arc<App>,
     snapshot: Snapshot,
+    /// Keeps the backup from being deleted meanwhile.
+    _guard: ReadGuard,
 }
 
 impl Reader {
     pub fn new(app: Arc<App>, snapshot: Snapshot) -> Self {
-        Self { app, snapshot }
+        Self {
+            _guard: app.guard_reading(&snapshot),
+            app,
+            snapshot,
+        }
     }
 
     pub async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply, Infallible> {
@@ -42,8 +48,8 @@ impl Reader {
         check_file_name(name)?;
         let repo = &self.app.repo;
         let data = repo.load_file(&self.snapshot, name, MAX_INDEX_SIZE).await?;
-        if name.ends_with(".fidx") {
-            check_fixed_index(&data).with_context(|| format!("{name} is damaged"))?;
+        if !name.ends_with(".blob") {
+            check_index(name, &data).with_context(|| format!("{name} is damaged"))?;
         }
         Ok(reply_binary(data))
     }

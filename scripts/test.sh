@@ -67,7 +67,7 @@ echo "== unit and integration tests"
 $compose run --rm rust cargo test --locked -- --include-ignored --show-output --test-threads=2
 
 echo "== official client"
-$compose up -d --build proxy-openssh proxy-sftpgo pbs-client
+$compose up -d --build proxy-openssh proxy-sftpgo proxy-small pbs-client
 sh tests/client.sh
 
 echo "== all tests passed"

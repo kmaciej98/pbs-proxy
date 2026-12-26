@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use common::{LIMIT, Link, SERVERS};
-use pbs_proxy::format::{Digest, sha256};
-use pbs_proxy::index::{Entry, Index, Marker};
+use pbs_proxy::format::{Digest, Manifest, encode_blob, sha256};
+use pbs_proxy::index::{Entry, Index, Marker, State};
 use pbs_proxy::pool::Pool;
-use pbs_proxy::repo::{Repo, Status, Upload};
+use pbs_proxy::repo::{Change, Repo, Status, Upload};
 use pbs_proxy::sftp::{Client, Config};
 use pbs_proxy::snapshot::{Group, Snapshot};
 use tempfile::TempDir;
@@ -80,6 +80,8 @@ fn entry(time: i64) -> Entry {
         owner: "backup@pbs".into(),
         manifest: MANIFEST.to_vec(),
         manifest_size: 2,
+        protected: false,
+        has_log: false,
     }
 }
 
@@ -90,6 +92,35 @@ async fn publish(repo: &Repo, upload: &Upload, time: i64) -> Result<()> {
 
 async fn count(index: &Index) -> Result<usize> {
     Ok(index.snapshots(None, None).await?.len())
+}
+
+/// Publishes a backup with a real manifest and returns its directory.
+async fn publish_complete(setup: &Setup, repo: &Repo, time: i64) -> Result<String> {
+    let upload = repo.begin().await?;
+    repo.store_file(&upload, "disk.img.fidx", b"index").await?;
+    let manifest = encode_blob(MANIFEST);
+    repo.store_file(&upload, "index.json.blob", &manifest)
+        .await?;
+    repo.publish(&upload, entry(time)).await?;
+    Ok(format!("{}/{}", setup.path, entry(time).snapshot))
+}
+
+/// Notes as recorded in the index.
+async fn notes(index: &Index, time: i64) -> Result<String> {
+    let entry = index.snapshot(&entry(time).snapshot).await?;
+    let manifest: Manifest = serde_json::from_slice(&entry.expect("listed").manifest)?;
+    let notes = manifest.unprotected.get("notes");
+    Ok(notes
+        .and_then(|notes| notes.as_str())
+        .unwrap_or_default()
+        .into())
+}
+
+async fn names(client: &Client, dir: &str) -> Result<Vec<String>> {
+    let entries = client.list(dir).await?;
+    let mut names: Vec<_> = entries.into_iter().map(|entry| entry.name).collect();
+    names.sort();
+    Ok(names)
 }
 
 fn error<T>(result: Result<T>) -> String {
@@ -218,9 +249,149 @@ async fn interrupted_finish_is_resolved() -> Result<()> {
         .map(|entry| entry.snapshot.time)
         .collect();
     ensure!(times == [1, 3], "{times:?}");
-    ensure!(index.announced().await?.is_empty());
+    ensure!(index.unsettled().await?.is_empty());
     let partial = client.list(&format!("{group}/1970-01-01T00:00:04Z")).await;
     ensure!(partial.is_err_and(|err| err.is_not_found()));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs compose.test.yaml"]
+async fn finished_backups_can_be_changed() -> Result<()> {
+    for (number, variant) in (0..).zip(VARIANTS) {
+        let setup = Setup::new(22080 + number, variant).await?;
+        let client = setup.client().await?;
+        let snapshot = [entry(1).snapshot];
+        let dir = {
+            let (repo, index) = setup.open(setup.data.path())?;
+            let dir = publish_complete(&setup, &repo, 1).await?;
+            publish_complete(&setup, &repo, 2).await?;
+            for text in ["first", "second\nline"] {
+                repo.change(&snapshot, &Change::Notes(text.into())).await?;
+                ensure!(notes(&index, 1).await? == text);
+            }
+            for _ in 0..2 {
+                repo.change(&snapshot, &Change::Protect(true)).await?;
+            }
+            repo.change(&snapshot, &Change::Log(b"log".to_vec()))
+                .await?;
+            let again = repo.change(&snapshot, &Change::Log(b"x".to_vec())).await;
+            ensure!(error(again).contains("already has a log"));
+            let message = error(repo.change(&snapshot, &Change::Delete).await);
+            ensure!(message.contains("is protected"), "{message}");
+            dir
+        };
+        let expected = [
+            ".protected",
+            "client.log.blob",
+            "disk.img.fidx",
+            "index.json.blob",
+        ];
+        ensure!(names(&client, &dir).await? == expected);
+        ensure!(client.get(&format!("{dir}/client.log.blob"), 100).await? == b"log");
+        let raw = client.get(&format!("{dir}/index.json.blob"), 1000).await?;
+        let (manifest, _) = Manifest::parse(&raw)?;
+        ensure!(manifest.unprotected["notes"] == "second\nline");
+        ensure!(manifest.files.len() == 1);
+
+        // After a restart.
+        let (repo, index) = setup.open(setup.data.path())?;
+        let known = index.snapshot(&snapshot[0]).await?.expect("listed");
+        ensure!(known.protected && known.has_log);
+        ensure!(known.manifest_size == raw.len() as u64);
+        for _ in 0..2 {
+            repo.change(&snapshot, &Change::Protect(false)).await?;
+        }
+        repo.change(&snapshot, &Change::Delete).await?;
+        ensure!(client.list(&dir).await.is_err_and(|err| err.is_not_found()));
+        ensure!(count(&index).await? == 1);
+        ensure!(notes(&index, 2).await?.is_empty());
+        let message = error(repo.change(&snapshot, &Change::Delete).await);
+        ensure!(message.contains("no such backup"), "{message}");
+        drop(repo.begin().await?);
+    }
+    Ok(())
+}
+
+/// The proxy died or lost the server in the middle of a change.
+#[tokio::test]
+#[ignore = "needs compose.test.yaml"]
+async fn interrupted_changes_are_resolved() -> Result<()> {
+    for (number, variant) in (0..).zip(VARIANTS) {
+        interrupted_changes(Setup::new(22090 + number, variant).await?).await?;
+    }
+    Ok(())
+}
+
+async fn interrupted_changes(setup: Setup) -> Result<()> {
+    let client = setup.client().await?;
+    let (repo, index) = setup.open(setup.data.path())?;
+    let mut dirs = vec![String::new()];
+    for time in 1..=7 {
+        dirs.push(publish_complete(&setup, &repo, time).await?);
+    }
+    let set_state = |time, state| index.set_state(entry(time).snapshot, state);
+    let manifest = |time: usize| format!("{}/index.json.blob", dirs[time]);
+
+    // 1: replacing the manifest on a server that cannot do that atomically.
+    let new = pbs_proxy::format::replace_notes(&encode_blob(MANIFEST), "new")?;
+    client.remove(&manifest(1)).await?;
+    client.write(&format!("{}.new", manifest(1)), &new).await?;
+    set_state(1, State::Changing).await?;
+    // 2: deleting had begun. 3: it had not.
+    client.remove(&manifest(2)).await?;
+    set_state(2, State::Deleting).await?;
+    set_state(3, State::Deleting).await?;
+    // 4: something else is wrong, which is no reason to remove the rest.
+    client.remove(&manifest(4)).await?;
+    set_state(4, State::Changing).await?;
+    // 5: protected on the server, but the index missed that.
+    client
+        .write(&format!("{}/.protected", dirs[5]), b"")
+        .await?;
+    // 6: the same without a manifest.
+    client
+        .write(&format!("{}/.protected", dirs[6]), b"")
+        .await?;
+    client.remove(&manifest(6)).await?;
+    // 7: deleting cannot be completed, which must not block anything else.
+    client.remove(&manifest(7)).await?;
+    client.create_dir(&format!("{}/other", dirs[7])).await?;
+    client
+        .write(&format!("{}/other/file", dirs[7]), b"")
+        .await?;
+    set_state(7, State::Deleting).await?;
+
+    drop(repo.begin().await?);
+    ensure!(repo.status() == Status::Online);
+    let unsettled = index.unsettled().await?;
+    ensure!(unsettled.len() == 1 && unsettled[0].0.snapshot == entry(7).snapshot);
+    ensure!(notes(&index, 1).await? == "new");
+    ensure!(names(&client, &dirs[1]).await? == ["disk.img.fidx", "index.json.blob"]);
+    ensure!(client.list(&dirs[2]).await.is_err());
+    ensure!(names(&client, &dirs[3]).await?.len() == 2);
+    ensure!(names(&client, &dirs[4]).await? == ["disk.img.fidx"]);
+    ensure!(count(&index).await? == 6);
+    let message = error(repo.change(&[entry(6).snapshot], &Change::Delete).await);
+    ensure!(message.contains("is protected"), "{message}");
+    ensure!(names(&client, &dirs[6]).await? == [".protected", "disk.img.fidx"]);
+    let snapshots = [3, 5].map(|time| entry(time).snapshot);
+    let message = error(repo.change(&snapshots, &Change::Delete).await);
+    ensure!(message.contains("is protected"), "{message}");
+    ensure!(client.list(&dirs[3]).await.is_err());
+    ensure!(names(&client, &dirs[5]).await?.len() == 3);
+    let known = index.snapshot(&snapshots[1]).await?.expect("listed");
+    ensure!(known.protected);
+
+    // Silence: an error in time, and the backup stays on the list until it is
+    // known what happened.
+    setup.link.silence().await?;
+    let start = Instant::now();
+    let snapshot = [entry(1).snapshot];
+    ensure!(repo.change(&snapshot, &Change::Delete).await.is_err());
+    println!("deleting failed after {:?}", start.elapsed());
+    ensure!(start.elapsed() < LIMIT * 3);
+    ensure!(index.snapshot(&snapshot[0]).await?.is_some());
     Ok(())
 }
 

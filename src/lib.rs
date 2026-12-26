@@ -9,6 +9,7 @@ pub mod health;
 pub mod http;
 pub mod index;
 pub mod pool;
+pub mod prune;
 pub mod reader;
 pub mod repo;
 pub mod server;

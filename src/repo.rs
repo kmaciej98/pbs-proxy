@@ -9,21 +9,24 @@
 //! .proxy/tmp/                   unfinished files and backups
 //! .chunks/<4 hex digits>/<digest>
 //! vm/<id>/owner
-//! vm/<id>/<time>/index.json.blob, *.fidx, *.blob
+//! vm/<id>/<time>/index.json.blob, *.fidx, *.didx, *.blob, .protected
 //! ```
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use aws_lc_rs::rand;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 use tracing::{debug, info, warn};
 
-use crate::format::{Blob, Digest, MANIFEST_NAME, MAX_ENCODED_SIZE, Manifest};
-use crate::index::{Entry, Index, Marker};
+use crate::format::{
+    Blob, Digest, LOG_NAME, MANIFEST_NAME, MAX_ENCODED_SIZE, Manifest, PROTECTED_NAME,
+    replace_notes,
+};
+use crate::index::{Entry, Index, Marker, State};
 use crate::pool::Pool;
 use crate::sftp::{self, Client, Space};
 use crate::snapshot::Snapshot;
@@ -51,6 +54,17 @@ struct RepoFile {
     format: u32,
     id: String,
     epoch: String,
+}
+
+/// What can be done to a finished backup.
+#[derive(Debug)]
+pub enum Change {
+    /// The chunks stay, as other backups may use them.
+    Delete,
+    Notes(String),
+    Protect(bool),
+    /// Adds the task log, a blob.
+    Log(Vec<u8>),
 }
 
 pub struct Repo {
@@ -102,17 +116,17 @@ impl Repo {
     /// Checks the server regularly, so that lists, status and new backups never
     /// have to find out that it is away.
     pub async fn monitor(&self) {
+        let mut checked = None::<Instant>;
         loop {
-            {
+            // A request may have found an outage since the last check.
+            let is_due = checked.is_none_or(|time| time.elapsed() >= CHECK_INTERVAL);
+            if is_due || self.status() != Status::Online {
                 let mut opened = self.opened.lock().await;
                 let _ = self.check(&mut opened).await;
+                checked = Some(Instant::now());
             }
             self.pool.close_idle(false);
-            tokio::time::sleep(match self.status() {
-                Status::Online => CHECK_INTERVAL,
-                _ => RETRY_INTERVAL,
-            })
-            .await;
+            tokio::time::sleep(RETRY_INTERVAL).await;
         }
     }
 
@@ -140,7 +154,7 @@ impl Repo {
     }
 
     async fn try_check(&self, opened: &mut bool) -> Result<()> {
-        let client = self.pool.get().await?;
+        let client = self.pool.control().await?;
         let result = self.check_with(&client, opened).await;
         client.release();
         result
@@ -151,9 +165,20 @@ impl Repo {
             self.verify(client).await?;
         } else {
             self.open(client).await?;
-            self.clean_up(client).await?;
-            *opened = true;
+            self.empty_tmp(client).await?;
         }
+        // Whoever changes a backup holds `opened`, so these were interrupted.
+        for (entry, state) in self.index.unsettled().await? {
+            let snapshot = entry.snapshot.clone();
+            if let Err(err) = self.settle(client, entry, state).await {
+                if !client.is_alive() {
+                    return Err(err);
+                }
+                // One bad directory must not block all other backups.
+                warn!("{snapshot}: cannot complete an interrupted change: {err:#}");
+            }
+        }
+        *opened = true;
         match client.space(&self.root).await {
             Ok(Some(space)) => self.index.set_space(space).await?,
             Ok(None) => {}
@@ -278,17 +303,8 @@ impl Repo {
             epoch: marker.pending.clone(),
         };
         let data = serde_json::to_vec_pretty(&file)?;
-        let path = self.path(".proxy/repo.json");
-        let new = format!("{path}.new");
-        client.write(&new, &data).await?;
-        if !client.features().posix_rename {
-            // `read_repo_file` repairs an interruption right here.
-            match client.remove(&path).await {
-                Err(err) if !err.is_not_found() => return Err(err.into()),
-                _ => {}
-            }
-        }
-        client.rename(&new, &path).await?;
+        // `read_repo_file` repairs an interruption.
+        replace(client, &self.path(".proxy/repo.json"), &data).await?;
         marker.epoch = marker.pending.clone();
         self.index.set_marker(marker).await
     }
@@ -321,29 +337,7 @@ impl Repo {
 
     /// Removes leftovers of interrupted backups. Only call this while no backup
     /// is running and `opened` is locked.
-    async fn clean_up(&self, client: &Client) -> Result<()> {
-        for entry in self.index.announced().await? {
-            let snapshot = entry.snapshot;
-            let present = match client.list(&self.path(&snapshot.to_string())).await {
-                Ok(files) => files,
-                Err(err) if err.is_not_found() => Vec::new(),
-                Err(err) => return Err(err.into()),
-            };
-            // Some servers move directories file by file.
-            let manifest: Manifest = serde_json::from_slice(&entry.manifest)?;
-            let mut expected = manifest.files.iter().map(|file| file.filename.as_str());
-            let has = |name: &str| present.iter().any(|file| file.name == name);
-            if has(MANIFEST_NAME) && expected.all(has) {
-                info!("{snapshot}: complete after all");
-                self.index.complete_snapshot(snapshot).await?;
-            } else {
-                if !present.is_empty() {
-                    let path = self.path(&snapshot.to_string());
-                    remove_dir_with_files(client, &path).await?;
-                }
-                self.index.drop_announced(snapshot).await?;
-            }
-        }
+    async fn empty_tmp(&self, client: &Client) -> Result<()> {
         let tmp = self.path(".proxy/tmp");
         for entry in client.list(&tmp).await? {
             let path = format!("{tmp}/{}", entry.name);
@@ -356,6 +350,61 @@ impl Repo {
         Ok(())
     }
 
+    /// Ends a change to a backup, whether it worked or was interrupted: removes
+    /// what is incomplete and records what the server has.
+    async fn settle(&self, client: &Client, mut entry: Entry, state: State) -> Result<()> {
+        let snapshot = entry.snapshot.clone();
+        let dir = self.path(&snapshot.to_string());
+        let path = format!("{dir}/{MANIFEST_NAME}");
+        let mut names = list_names(client, &dir).await?;
+        // Without atomic replacement there is a moment with only the new one.
+        if state == State::Changing
+            && !names.iter().any(|name| name == MANIFEST_NAME)
+            && names.contains(&format!("{MANIFEST_NAME}.new"))
+        {
+            client.rename(&format!("{path}.new"), &path).await?;
+            names.push(MANIFEST_NAME.into());
+        }
+        let has = |name: &str| names.iter().any(|other| other == name);
+
+        let is_there = match state {
+            // Some servers move directories file by file.
+            State::Announced => {
+                let manifest: Manifest = serde_json::from_slice(&entry.manifest)?;
+                has(MANIFEST_NAME) && manifest.files.iter().all(|file| has(&file.filename))
+            }
+            // The manifest is the first to go. If a protected backup has none,
+            // something else happened to it.
+            State::Deleting => has(MANIFEST_NAME) || has(PROTECTED_NAME),
+            State::Changing | State::Complete => true,
+        };
+        if !is_there {
+            if !names.is_empty() {
+                remove_files(client, &dir, names).await?;
+            }
+            return self.index.forget_snapshot(snapshot).await;
+        }
+
+        if state == State::Announced {
+            info!("{snapshot}: complete after all");
+        }
+        entry.protected = has(PROTECTED_NAME);
+        entry.has_log = has(LOG_NAME);
+        let raw = match client.get(&path, MAX_ENCODED_SIZE as u64).await {
+            Err(err) if !client.is_alive() => return Err(err.into()),
+            result => result.map_err(anyhow::Error::from),
+        };
+        match raw.and_then(|raw| Ok((raw.len(), Manifest::parse(&raw)?.1))) {
+            Ok((size, manifest)) => {
+                entry.manifest = manifest;
+                entry.manifest_size = size as u64;
+            }
+            // Damaged by someone else. That must not block other backups.
+            Err(err) => warn!("{snapshot}: {err:#}"),
+        }
+        self.index.save_snapshot(entry).await
+    }
+
     fn ensure_not_offline(&self) -> Result<()> {
         match self.status() {
             Status::Offline(reason) => bail!("SFTP server is not available: {reason}"),
@@ -363,18 +412,23 @@ impl Repo {
         }
     }
 
-    /// Prepares for a new backup. Fails at once if the server is known to be
-    /// away, otherwise asks it.
-    pub async fn begin(&self) -> Result<Upload> {
+    /// Prepares for writing. Fails at once if the server is known to be away,
+    /// otherwise asks it.
+    async fn prepare(&self) -> Result<MutexGuard<'_, bool>> {
         self.ensure_not_offline()?;
         let mut opened = self.opened.lock().await;
         // Another check may have found out while we were waiting.
         self.ensure_not_offline()?;
         self.check(&mut opened).await?;
+        Ok(opened)
+    }
 
-        let client = self.pool.get().await?;
+    /// Prepares for a new backup.
+    pub async fn begin(&self) -> Result<Upload> {
+        let _opened = self.prepare().await?;
+        let client = self.pool.control().await?;
         if self.active.load(Ordering::SeqCst) == 0 {
-            self.clean_up(&client).await?;
+            self.empty_tmp(&client).await?;
         }
         // Uploaded chunks count even if the backup fails later, so this has to
         // come before them.
@@ -389,6 +443,97 @@ impl Repo {
             dir,
             _active: ActiveGuard(self.active.clone()),
         })
+    }
+
+    /// Changes backups one after another, up to the first error. Do not cancel
+    /// this, or the index is out of date until the next check.
+    pub async fn change(&self, snapshots: &[Snapshot], change: &Change) -> Result<()> {
+        let _opened = self.prepare().await?;
+        let client = self.pool.control().await?;
+        let mut result = Ok(());
+        for snapshot in snapshots {
+            result = self.change_one(&client, snapshot, change).await;
+            if result.is_err() {
+                break;
+            }
+        }
+        // This comes last because a full disk may have no room for it before
+        // something is deleted.
+        if client.is_alive() {
+            let marker = self.index.marker().await?.context("no local marker")?;
+            let changed = self.change_epoch(&client, marker).await;
+            result = result.and(changed);
+        }
+        client.release();
+        result
+    }
+
+    async fn change_one(
+        &self,
+        client: &Client,
+        snapshot: &Snapshot,
+        change: &Change,
+    ) -> Result<()> {
+        let entry = self.index.snapshot(snapshot).await?;
+        let entry = entry.with_context(|| format!("no such backup {snapshot}"))?;
+        let state = match change {
+            Change::Delete => State::Deleting,
+            _ => State::Changing,
+        };
+        self.index.set_state(snapshot.clone(), state).await?;
+        let result = self.apply(client, snapshot, change).await;
+        // If the connection broke, the next check does this.
+        if client.is_alive() {
+            let settled = self.settle(client, entry, state).await;
+            return result.and(settled);
+        }
+        result
+    }
+
+    async fn apply(&self, client: &Client, snapshot: &Snapshot, change: &Change) -> Result<()> {
+        let dir = self.path(&snapshot.to_string());
+        match change {
+            Change::Delete => {
+                let names = list_names(client, &dir).await?;
+                // The index knows that too, but the server has the last word.
+                ensure!(
+                    !names.iter().any(|name| name == PROTECTED_NAME),
+                    "{snapshot} is protected"
+                );
+                // It may be gone already.
+                if !names.is_empty() {
+                    remove_files(client, &dir, names).await?;
+                }
+            }
+            Change::Notes(notes) => {
+                let path = format!("{dir}/{MANIFEST_NAME}");
+                let old = client.get(&path, MAX_ENCODED_SIZE as u64).await?;
+                replace(client, &path, &replace_notes(&old, notes)?).await?;
+            }
+            Change::Protect(true) => {
+                client
+                    .write(&format!("{dir}/{PROTECTED_NAME}"), b"")
+                    .await?;
+            }
+            Change::Protect(false) => {
+                match client.remove(&format!("{dir}/{PROTECTED_NAME}")).await {
+                    Err(err) if err.is_not_found() => {}
+                    result => result?,
+                }
+            }
+            Change::Log(data) => {
+                let path = format!("{dir}/{LOG_NAME}");
+                match client.size(&path).await {
+                    Err(err) if err.is_not_found() => {}
+                    Err(err) => return Err(err.into()),
+                    Ok(_) => bail!("{snapshot} already has a log"),
+                }
+                let temp = self.path(&format!(".proxy/tmp/{}", random_id()?));
+                write_or_remove(client, &temp, data).await?;
+                client.rename(&temp, &path).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Stores a chunk. When this returns, the server has it.
@@ -493,7 +638,7 @@ impl Repo {
     pub async fn publish(&self, upload: &Upload, entry: Entry) -> Result<()> {
         let _opened = self.opened.lock().await;
         let snapshot = entry.snapshot.clone();
-        let client = self.pool.get().await?;
+        let client = self.pool.control().await?;
 
         let kind = self.path(&snapshot.group.kind);
         let group = self.path(&snapshot.group.to_string());
@@ -515,13 +660,13 @@ impl Repo {
         let marker = self.index.marker().await?.context("no local marker")?;
         self.change_epoch(&client, marker).await?;
         // If anything goes wrong from here on, the server may or may not have
-        // moved the directory. `clean_up` finds out before the next backup.
-        self.index.announce_snapshot(entry).await?;
+        // moved the directory. `settle` finds out during the next check.
+        self.index.announce_snapshot(entry.clone()).await?;
         let path = self.path(&snapshot.to_string());
         client.rename(&upload.dir, &path).await?;
         client.size(&format!("{path}/{MANIFEST_NAME}")).await?;
         client.release();
-        self.index.complete_snapshot(snapshot).await
+        self.index.save_snapshot(entry).await
     }
 
     /// Removes an unfinished backup. Failing is harmless, the next backup cleans
@@ -533,7 +678,7 @@ impl Repo {
             // If the server is away, backups waiting for `opened` learn it here
             // and do not have to find out one after another.
             self.check(&mut opened).await?;
-            let client = self.pool.get().await?;
+            let client = self.pool.control().await?;
             remove_dir_with_files(&client, &upload.dir).await?;
             // Its chunks stay. With a new epoch, a copy of the server made
             // before they arrived is recognized as older.
@@ -570,15 +715,58 @@ async fn make_dir(client: &Client, path: &str) -> sftp::Result<()> {
     }
 }
 
-/// Removes a directory that holds only files, the manifest first: without it
-/// the rest cannot be mistaken for a backup.
-async fn remove_dir_with_files(client: &Client, path: &str) -> sftp::Result<()> {
-    let mut entries = client.list(path).await?;
-    entries.sort_by_key(|entry| entry.name != MANIFEST_NAME);
-    for entry in entries {
-        client.remove(&format!("{path}/{}", entry.name)).await?;
+/// Replaces a file. A server without atomic replacement may be left with only
+/// `<path>.new` if this is interrupted.
+async fn replace(client: &Client, path: &str, data: &[u8]) -> sftp::Result<()> {
+    let new = format!("{path}.new");
+    write_or_remove(client, &new, data).await?;
+    if !client.features().posix_rename {
+        match client.remove(path).await {
+            Err(err) if !err.is_not_found() => return Err(err),
+            _ => {}
+        }
     }
-    client.remove_dir(path).await
+    client.rename(&new, path).await
+}
+
+/// Writes a file and leaves nothing behind if that fails, e.g. for lack of space.
+async fn write_or_remove(client: &Client, path: &str, data: &[u8]) -> sftp::Result<()> {
+    let result = client.write(path, data).await;
+    if result.is_err() && client.is_alive() {
+        let _ = client.remove(path).await;
+    }
+    result
+}
+
+/// Names of the files in a directory, none if it does not exist.
+async fn list_names(client: &Client, path: &str) -> sftp::Result<Vec<String>> {
+    match client.list(path).await {
+        Ok(entries) => Ok(entries.into_iter().map(|entry| entry.name).collect()),
+        Err(err) if err.is_not_found() => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Removes a directory that holds only files.
+async fn remove_dir_with_files(client: &Client, path: &str) -> sftp::Result<()> {
+    let entries = client.list(path).await?;
+    let names = entries.into_iter().map(|entry| entry.name).collect();
+    remove_files(client, path, names).await
+}
+
+/// Removes these files and then their directory. The manifest goes first, along
+/// with its possible replacement: without it the rest cannot be mistaken for a
+/// backup.
+async fn remove_files(client: &Client, dir: &str, mut names: Vec<String>) -> sftp::Result<()> {
+    names.sort_by_key(|name| match name.strip_prefix(MANIFEST_NAME) {
+        Some("") => 1,
+        Some(_) => 0,
+        None => 2,
+    });
+    for name in names {
+        client.remove(&format!("{dir}/{name}")).await?;
+    }
+    client.remove_dir(dir).await
 }
 
 fn random_id() -> Result<String> {

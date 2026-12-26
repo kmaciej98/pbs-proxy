@@ -1,33 +1,34 @@
-//! The regular API: login, status and lists.
+//! The regular API: login, status, lists and changes to finished backups.
 //!
-//! Nothing in here talks to the SFTP server except for starting a backup, so
-//! an outage cannot slow down Proxmox VE.
+//! Only starting a backup and changing one talk to the SFTP server, so an
+//! outage cannot slow down Proxmox VE.
 
 use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use hyper::body::Incoming;
-use hyper::header::CONTENT_TYPE;
 use hyper::service::service_fn;
 use hyper::{Method, Request, StatusCode};
+use jiff::tz::TimeZone;
 use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
-use crate::auth::Auth;
+use crate::auth::{Auth, now};
 use crate::backup::{Backup, speedtest};
 use crate::config::Config;
-use crate::format::{MANIFEST_NAME, Manifest};
+use crate::format::{Blob, LOG_NAME, MANIFEST_NAME, MAX_ENCODED_SIZE, Manifest, UNENCRYPTED_ERROR};
 use crate::http::{
-    ApiError, ApiResult, Params, param, parse_form, query_params, read_body, reply_data,
+    ApiError, ApiResult, Params, flag, param, query_params, read_body, read_params, reply_data,
 };
 use crate::index::{Entry, Index};
 use crate::pool::Pool;
+use crate::prune::{self, Keep};
 use crate::reader::Reader;
-use crate::repo::{Repo, Status};
+use crate::repo::{Change, Repo, Status};
 use crate::server::Reply;
 use crate::session::{self, BACKUP_PROTOCOL, READER_PROTOCOL};
 use crate::snapshot::{Group, Snapshot};
@@ -38,7 +39,6 @@ const VERSION: &str = "4.2";
 /// chunks that the client has not taken yet.
 const BACKUP_STREAMS: u32 = 16;
 const READER_STREAMS: u32 = 8;
-const MAX_LOGIN_BODY: usize = 64 * 1024;
 /// Slows down guessing.
 const FAILED_LOGIN_DELAY: Duration = Duration::from_secs(3);
 
@@ -52,6 +52,8 @@ pub struct App {
     datastore: String,
     capacity: Option<u64>,
     busy: Mutex<HashSet<Group>>,
+    /// Backups being restored, once per session.
+    reading: Mutex<Vec<Snapshot>>,
 }
 
 /// Keeps other backups of the same group out.
@@ -68,6 +70,21 @@ impl Drop for GroupLock {
     }
 }
 
+/// Keeps a backup from being deleted.
+pub struct ReadGuard {
+    app: Arc<App>,
+    snapshot: Snapshot,
+}
+
+impl Drop for ReadGuard {
+    fn drop(&mut self) {
+        let mut reading = self.app.reading();
+        if let Some(position) = reading.iter().position(|other| *other == self.snapshot) {
+            reading.swap_remove(position);
+        }
+    }
+}
+
 impl App {
     pub fn new(config: &Config, auth: Auth) -> Result<Arc<Self>> {
         let index = Index::open(&config.data_dir.join("index.db"))?;
@@ -81,6 +98,7 @@ impl App {
             datastore: config.datastore.clone(),
             capacity: config.capacity_bytes,
             busy: Mutex::default(),
+            reading: Mutex::default(),
         }))
     }
 
@@ -94,6 +112,18 @@ impl App {
             app: self.clone(),
             group: group.clone(),
         })
+    }
+
+    pub fn guard_reading(self: &Arc<Self>, snapshot: &Snapshot) -> ReadGuard {
+        self.reading().push(snapshot.clone());
+        ReadGuard {
+            app: self.clone(),
+            snapshot: snapshot.clone(),
+        }
+    }
+
+    fn reading(&self) -> MutexGuard<'_, Vec<Snapshot>> {
+        self.reading.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply, Infallible> {
@@ -128,6 +158,30 @@ impl App {
             return Err(ApiError::not_found("not found"));
         };
 
+        match path {
+            ["admin", "datastore", store, "upload-backup-log"] if method == Method::POST => {
+                return self.upload_log(store, req).await;
+            }
+            ["admin", "datastore", store, action] if method != Method::GET => {
+                let params = read_params(req).await?;
+                self.check_location(Some(store), &params)?;
+                return match (&method, *action) {
+                    (&Method::DELETE, "snapshots") => self.delete(&params).await,
+                    (&Method::POST, "prune") => self.prune(&params).await,
+                    (&Method::PUT, "notes") => {
+                        let notes = param(&params, "notes")?.to_string();
+                        self.change(&params, Change::Notes(notes)).await
+                    }
+                    (&Method::PUT, "protected") => {
+                        param(&params, "protected")?;
+                        let protect = flag(&params, "protected")?;
+                        self.change(&params, Change::Protect(protect)).await
+                    }
+                    _ => Err(not_supported(&method, action)),
+                };
+            }
+            _ => {}
+        }
         let params = query_params(&req);
         match (&method, path) {
             (&Method::GET, ["version"]) => Ok(reply_data(json!({
@@ -146,6 +200,11 @@ impl App {
                     "snapshots" => self.snapshots(&params).await,
                     "groups" => self.groups().await,
                     "files" => self.files(&params).await,
+                    "notes" => self.notes(&params).await,
+                    "protected" => {
+                        let entry = self.find(&Snapshot::from_params(&params)?).await?;
+                        Ok(reply_data(entry.protected.into()))
+                    }
                     _ => Err(not_supported(&method, action)),
                 }
             }
@@ -167,23 +226,10 @@ impl App {
     }
 
     async fn login(&self, req: Request<Incoming>) -> ApiResult {
-        let is_json = req
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("application/json"));
-        let body = read_body(&mut req.into_body(), 0, MAX_LOGIN_BODY).await?;
-        let (user, password) = if is_json {
-            let body: Value = serde_json::from_slice(&body).context("login")?;
-            let get = |name: &str| body[name].as_str().unwrap_or_default().to_string();
-            (get("username"), get("password"))
-        } else {
-            let mut body = parse_form(&body);
-            let mut get = |name| body.remove(name).unwrap_or_default();
-            (get("username"), get("password"))
-        };
-
-        match self.auth.login(&user, &password) {
+        let params = read_params(req).await?;
+        let user = param(&params, "username")?;
+        let password = param(&params, "password")?;
+        match self.auth.login(user, password) {
             Some(ticket) => Ok(reply_data(json!({
                 "username": user,
                 "ticket": ticket.ticket,
@@ -268,22 +314,108 @@ impl App {
         Ok(reply_data(files(&entry).into()))
     }
 
-    pub async fn find(&self, snapshot: &Snapshot) -> Result<Entry, ApiError> {
-        let group = snapshot.group.clone();
+    async fn notes(&self, params: &Params) -> ApiResult {
+        let entry = self.find(&Snapshot::from_params(params)?).await?;
+        let notes = serde_json::from_slice(&entry.manifest)
+            .ok()
+            .and_then(|manifest: Manifest| manifest.unprotected.get("notes").cloned());
+        Ok(reply_data(notes.unwrap_or_else(|| "".into())))
+    }
+
+    async fn find(&self, snapshot: &Snapshot) -> Result<Entry, ApiError> {
         self.index
-            .snapshots(Some(group.kind), Some(group.id))
+            .snapshot(snapshot)
             .await?
-            .into_iter()
-            .find(|entry| entry.snapshot == *snapshot)
             .ok_or_else(|| ApiError::not_found(format!("no such backup {snapshot}")))
+    }
+
+    /// Changes one backup.
+    async fn change(self: &Arc<Self>, params: &Params, change: Change) -> ApiResult {
+        let snapshot = Snapshot::from_params(params)?;
+        self.find(&snapshot).await?;
+        self.run_change(vec![snapshot], change).await?;
+        Ok(reply_data(Value::Null))
+    }
+
+    /// Must not stop halfway if the client disconnects.
+    async fn run_change(self: &Arc<Self>, snapshots: Vec<Snapshot>, change: Change) -> Result<()> {
+        let app = self.clone();
+        tokio::spawn(async move { app.repo.change(&snapshots, &change).await }).await?
+    }
+
+    async fn delete(self: &Arc<Self>, params: &Params) -> ApiResult {
+        let snapshot = Snapshot::from_params(params)?;
+        let entry = self.find(&snapshot).await?;
+        if entry.protected {
+            return Err(anyhow!("{snapshot} is protected").into());
+        }
+        if self.reading().contains(&snapshot) {
+            return Err(anyhow!("{snapshot} is being restored").into());
+        }
+        self.run_change(vec![snapshot.clone()], Change::Delete)
+            .await?;
+        info!("{snapshot}: deleted");
+        Ok(reply_data(Value::Null))
+    }
+
+    /// Applies the retention rules to one group.
+    async fn prune(self: &Arc<Self>, params: &Params) -> ApiResult {
+        let group = Group::new(param(params, "backup-type")?, param(params, "backup-id")?)?;
+        let keep = Keep::from_params(params)?;
+        let dry_run = flag(params, "dry-run")?;
+        let entries = self
+            .index
+            .snapshots(Some(group.kind.clone()), Some(group.id.clone()))
+            .await?;
+        let backups: Vec<(i64, bool)> = entries
+            .iter()
+            .map(|entry| (entry.snapshot.time, entry.protected))
+            .collect();
+        let mut kept = prune::select(&backups, &keep, now(), &TimeZone::system())?;
+        {
+            let reading = self.reading();
+            for (entry, keep) in entries.iter().zip(&mut kept) {
+                *keep |= reading.contains(&entry.snapshot);
+            }
+        }
+
+        let expired: Vec<Snapshot> = entries
+            .iter()
+            .zip(&kept)
+            .filter(|(_, keep)| !**keep)
+            .map(|(entry, _)| entry.snapshot.clone())
+            .collect();
+        if !dry_run && !expired.is_empty() {
+            let count = expired.len();
+            self.run_change(expired, Change::Delete).await?;
+            info!("{group}: retention deleted {count} backups");
+        }
+        let result = entries.iter().zip(kept).map(|(entry, keep)| {
+            json!({
+                "backup-type": group.kind,
+                "backup-id": group.id,
+                "backup-time": entry.snapshot.time,
+                "keep": keep,
+                "protected": entry.protected,
+            })
+        });
+        Ok(reply_data(result.collect()))
+    }
+
+    async fn upload_log(self: &Arc<Self>, store: &str, req: Request<Incoming>) -> ApiResult {
+        let params = query_params(&req);
+        self.check_location(Some(store), &params)?;
+        let data = read_body(&mut req.into_body(), 0, MAX_ENCODED_SIZE).await?;
+        let blob = Blob::parse(&data).context(LOG_NAME)?;
+        if self.require_encryption && !blob.encrypted {
+            return Err(anyhow!(UNENCRYPTED_ERROR).into());
+        }
+        self.change(&params, Change::Log(data)).await
     }
 
     async fn start_backup(self: Arc<Self>, req: Request<Incoming>, params: Params) -> ApiResult {
         self.check_location(None, &params)?;
-        if params
-            .get("benchmark")
-            .is_some_and(|value| value == "true" || value == "1")
-        {
+        if flag(&params, "benchmark")? {
             let (reply, session) =
                 session::accept(req, BACKUP_PROTOCOL, BACKUP_STREAMS, service_fn(speedtest))
                     .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
@@ -310,8 +442,8 @@ impl App {
     async fn start_reader(self: Arc<Self>, req: Request<Incoming>, params: Params) -> ApiResult {
         self.check_location(None, &params)?;
         let snapshot = Snapshot::from_params(&params)?;
+        let reader = Arc::new(Reader::new(self.clone(), snapshot.clone()));
         self.find(&snapshot).await?;
-        let reader = Arc::new(Reader::new(self, snapshot.clone()));
         let service = service_fn(move |req| reader.clone().handle(req));
         let (reply, session) = session::accept(req, READER_PROTOCOL, READER_STREAMS, service)
             .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
@@ -339,7 +471,7 @@ fn describe(entry: &Entry) -> Value {
     add("backup-id", json!(entry.snapshot.group.id));
     add("backup-time", json!(entry.snapshot.time));
     add("owner", json!(entry.owner));
-    add("protected", json!(false));
+    add("protected", json!(entry.protected));
     add("files", json!(files));
     add("size", json!(size));
     if let Ok(manifest) = serde_json::from_slice::<Manifest>(&entry.manifest) {
@@ -380,5 +512,8 @@ fn files(entry: &Entry) -> Vec<Value> {
         "crypt-mode": signed,
         "size": entry.manifest_size,
     }));
+    if entry.has_log {
+        files.push(json!({ "filename": LOG_NAME }));
+    }
     files
 }

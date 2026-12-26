@@ -22,9 +22,9 @@ use tracing::{info, warn};
 use crate::api::{App, GroupLock};
 use crate::auth::now;
 use crate::format::{
-    Blob, Digest, FIXED_CHUNK_SIZE, FixedIndex, MANIFEST_NAME, MAX_CHUNK_SIZE, MAX_ENCODED_SIZE,
-    MAX_IMAGE_SIZE, Manifest, UNENCRYPTED_ERROR, check_chunk, is_never_encrypted, parse_digest,
-    sha256,
+    Blob, Digest, DynamicIndex, FIXED_CHUNK_SIZE, FixedIndex, MANIFEST_NAME, MAX_CHUNK_SIZE,
+    MAX_ENCODED_SIZE, MAX_IMAGE_SIZE, Manifest, UNENCRYPTED_ERROR, check_chunk, is_never_encrypted,
+    parse_digest, sha256,
 };
 use crate::http::{
     ApiError, ApiResult, Params, discard_body, number, param, query_params, read_body, reply_data,
@@ -68,10 +68,11 @@ enum Stage {
 
 #[derive(Default)]
 struct Content {
-    writers: HashMap<u64, ImageWriter>,
+    writers: HashMap<u64, Writer>,
     last_writer: u64,
-    /// Uploaded chunks with less than the usual content, and its size.
-    small_chunks: HashMap<Digest, u64>,
+    /// Size of the content of the uploaded chunks, except for those of the
+    /// usual size.
+    chunk_sizes: HashMap<Digest, u64>,
     /// Names of files that are complete or being written.
     names: HashSet<String>,
     files: HashMap<String, StoredFile>,
@@ -174,9 +175,15 @@ impl Backup {
         match (req.method(), req.uri().path()) {
             (&Method::POST, "/blob") => self.blob(&params, body).await,
             (&Method::POST, "/fixed_index") => Ok(reply_data(self.create_image(&params)?.into())),
-            (&Method::POST, "/fixed_chunk") => self.chunk(&params, body).await,
-            (&Method::PUT, "/fixed_index") => self.append(body).await,
-            (&Method::POST, "/fixed_close") => self.close_image(&params).await,
+            (&Method::POST, "/dynamic_index") => {
+                Ok(reply_data(self.create_archive(&params)?.into()))
+            }
+            (&Method::POST, "/fixed_chunk") => {
+                self.chunk(&params, body, FIXED_CHUNK_SIZE as usize).await
+            }
+            (&Method::POST, "/dynamic_chunk") => self.chunk(&params, body, MAX_CHUNK_SIZE).await,
+            (&Method::PUT, "/fixed_index" | "/dynamic_index") => self.append(body).await,
+            (&Method::POST, "/fixed_close" | "/dynamic_close") => self.close(&params).await,
             (&Method::POST, "/finish") => {
                 // Must not stop halfway if the client disconnects.
                 let backup = self.clone();
@@ -188,9 +195,6 @@ impl Backup {
             (&Method::GET, "/previous_backup_time") => Ok(reply_data(Value::Null)),
             (&Method::GET, "/previous") => Err(ApiError::not_found(
                 "incremental backups are not supported yet",
-            )),
-            (_, path) if path.starts_with("/dynamic_") => Err(ApiError::not_found(
-                "container and file backups are not supported yet",
             )),
             (method, path) => Err(ApiError::not_found(format!(
                 "{method} {path} is not supported"
@@ -219,12 +223,12 @@ impl Backup {
         Ok(reply_data(Value::Null))
     }
 
-    async fn chunk(&self, params: &Params, body: &mut Incoming) -> ApiResult {
+    async fn chunk(&self, params: &Params, body: &mut Incoming, limit: usize) -> ApiResult {
         let digest = parse_digest(param(params, "digest")?)?;
         let size: usize = number(params, "size")?;
         let encoded_size: usize = number(params, "encoded-size")?;
         let wid: u64 = number(params, "wid")?;
-        if !(1..=FIXED_CHUNK_SIZE as usize).contains(&size) {
+        if !(1..=limit).contains(&size) {
             return Err(anyhow!("invalid chunk size {size}").into());
         }
         if !self.content().writers.contains_key(&wid) {
@@ -252,8 +256,8 @@ impl Backup {
             return Err(anyhow!("got {received} instead of {encoded_size} bytes").into());
         }
         self.received.fetch_add(received as u64, Ordering::Relaxed);
-        if (size as u64) < FIXED_CHUNK_SIZE {
-            self.content().small_chunks.insert(digest, size as u64);
+        if size as u64 != FIXED_CHUNK_SIZE {
+            self.content().chunk_sizes.insert(digest, size as u64);
         }
         Ok(reply_data(hex::encode(digest).into()))
     }
@@ -290,8 +294,18 @@ impl Backup {
             false => None,
         };
         let writer = ImageWriter::new(name, size)?;
-        self.reserve_name(name)?;
+        self.add_writer(name, Writer::Image(writer))
+    }
 
+    fn create_archive(&self, params: &Params) -> Result<u64> {
+        let name = param(params, "archive-name")?;
+        check_file_name(name)?;
+        ensure!(name.ends_with(".didx"), "{name:?} is not an archive");
+        self.add_writer(name, Writer::Archive(ArchiveWriter::new(name)))
+    }
+
+    fn add_writer(&self, name: &str, writer: Writer) -> Result<u64> {
+        self.reserve_name(name)?;
         let mut content = self.content();
         ensure!(content.writers.len() < MAX_WRITERS, "too many open files");
         content.last_writer += 1;
@@ -317,18 +331,21 @@ impl Backup {
         let mut content = self.content();
         let Content {
             writers,
-            small_chunks,
+            chunk_sizes,
             ..
         } = &mut *content;
         let writer = writers.get_mut(&append.wid).context("no such writer")?;
         for (digest, offset) in digests.iter().zip(append.offset_list) {
-            let size = small_chunks.get(digest).unwrap_or(&FIXED_CHUNK_SIZE);
-            writer.set(offset, *size, digest)?;
+            let size = *chunk_sizes.get(digest).unwrap_or(&FIXED_CHUNK_SIZE);
+            match writer {
+                Writer::Image(writer) => writer.set(offset, size, digest)?,
+                Writer::Archive(writer) => writer.push(offset, size, digest)?,
+            }
         }
         Ok(reply_data(Value::Null))
     }
 
-    async fn close_image(&self, params: &Params) -> ApiResult {
+    async fn close(&self, params: &Params) -> ApiResult {
         let wid: u64 = number(params, "wid")?;
         let count: u64 = number(params, "chunk-count")?;
         let size: u64 = number(params, "size")?;
@@ -336,10 +353,11 @@ impl Backup {
 
         let writer = self.content().writers.remove(&wid);
         let writer = writer.context("no such writer")?;
-        let name = writer.name.clone();
-        let (index, real_checksum) = writer
-            .close(count, size)
-            .with_context(|| format!("closing {name}"))?;
+        let (name, closed) = match writer {
+            Writer::Image(writer) => (writer.name.clone(), writer.close(count, size)),
+            Writer::Archive(writer) => (writer.name.clone(), writer.close(count, size)),
+        };
+        let (index, real_checksum) = closed.with_context(|| format!("closing {name}"))?;
         if real_checksum != checksum {
             return Err(anyhow!("{name}: wrong checksum").into());
         }
@@ -367,6 +385,8 @@ impl Backup {
             owner: self.app.owner().to_string(),
             manifest,
             manifest_size: raw.len() as u64,
+            protected: false,
+            has_log: false,
         };
         let repo = &self.app.repo;
         repo.store_file(&self.upload, MANIFEST_NAME, &raw).await?;
@@ -388,10 +408,7 @@ impl Backup {
         ensure!(content.writers.is_empty(), "there are unfinished files");
         ensure!(!content.files.is_empty(), "the backup is empty");
         let raw = content.manifest.clone().context("no manifest")?;
-        let json = Blob::parse(&raw)
-            .and_then(|blob| blob.decode(MAX_CHUNK_SIZE))
-            .context(MANIFEST_NAME)?;
-        let manifest: Manifest = serde_json::from_slice(&json).context(MANIFEST_NAME)?;
+        let (manifest, json) = Manifest::parse(&raw)?;
 
         let group = &self.snapshot.group;
         ensure!(
@@ -456,6 +473,52 @@ impl Backup {
 
     fn content(&self) -> MutexGuard<'_, Content> {
         self.content.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+enum Writer {
+    Image(ImageWriter),
+    Archive(ArchiveWriter),
+}
+
+/// Collects the chunks of one archive, which come in order and in any size.
+struct ArchiveWriter {
+    name: String,
+    index: DynamicIndex,
+    count: u64,
+    end: u64,
+}
+
+impl ArchiveWriter {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            index: DynamicIndex::default(),
+            count: 0,
+            end: 0,
+        }
+    }
+
+    fn push(&mut self, offset: u64, size: u64, digest: &Digest) -> Result<()> {
+        let name = &self.name;
+        ensure!(
+            offset == self.end,
+            "{name}: chunk at {offset} instead of {}",
+            self.end
+        );
+        self.end = offset.checked_add(size).context("offset out of range")?;
+        self.count += 1;
+        self.index
+            .push(self.end, digest)
+            .with_context(|| name.clone())
+    }
+
+    /// Returns the index file and its checksum.
+    fn close(self, count: u64, size: u64) -> Result<(Vec<u8>, Digest)> {
+        ensure!(self.count == count, "got {} chunks", self.count);
+        ensure!(self.end == size, "got {} bytes", self.end);
+        ensure!(size > 0, "the archive is empty");
+        Ok(self.index.finish(random_uuid()?, now()))
     }
 }
 
@@ -535,10 +598,14 @@ impl ImageWriter {
             "a chunk in the middle is too small"
         );
         ensure!(self.present.iter().all(|set| *set), "chunks are missing");
-        let mut uuid = [0; 16];
-        rand::fill(&mut uuid).context("no random numbers")?;
-        Ok(self.index.finish(size, uuid, now()))
+        Ok(self.index.finish(size, random_uuid()?, now()))
     }
+}
+
+fn random_uuid() -> Result<[u8; 16]> {
+    let mut uuid = [0; 16];
+    rand::fill(&mut uuid).context("no random numbers")?;
+    Ok(uuid)
 }
 
 /// Session of `proxmox-backup-client benchmark`, which measures the network and
@@ -559,7 +626,7 @@ pub async fn speedtest(req: Request<Incoming>) -> Result<Reply, Infallible> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::check_fixed_index;
+    use crate::format::check_index;
 
     const CHUNK: u64 = FIXED_CHUNK_SIZE;
 
@@ -575,7 +642,7 @@ mod tests {
             writer.set(0, CHUNK, &[1; 32]).unwrap();
             writer.set(CHUNK, CHUNK, &[2; 32]).unwrap();
             let (index, checksum) = writer.close(3, 2 * CHUNK + 512).unwrap();
-            check_fixed_index(&index).unwrap();
+            check_index("disk.img.fidx", &index).unwrap();
             assert_eq!(checksum, sha256(&[[1; 32], [2; 32], [3; 32]].concat()));
         }
     }
@@ -594,6 +661,24 @@ mod tests {
         }
         assert!(ImageWriter::new("x.fidx", Some(0)).is_err());
         assert!(ImageWriter::new("x.fidx", Some(u64::MAX)).is_err());
+    }
+
+    #[test]
+    fn archives_need_chunks_in_order() {
+        let writer = || {
+            let mut writer = ArchiveWriter::new("root.pxar.didx");
+            writer.push(0, 100, &[1; 32]).unwrap();
+            writer.push(100, CHUNK, &[2; 32]).unwrap();
+            writer
+        };
+        let (index, _) = writer().close(2, CHUNK + 100).unwrap();
+        check_index("root.pxar.didx", &index).unwrap();
+        for offset in [0, 100, CHUNK + 99, CHUNK + 101] {
+            assert!(writer().push(offset, 1, &[3; 32]).is_err());
+        }
+        assert!(writer().close(1, CHUNK + 100).is_err());
+        assert!(writer().close(2, CHUNK).is_err());
+        assert!(ArchiveWriter::new("x.didx").close(0, 0).is_err());
     }
 
     #[test]

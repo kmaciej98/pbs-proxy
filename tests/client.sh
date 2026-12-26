@@ -51,7 +51,7 @@ restore() {
 snapshots() {
     client proxmox-backup-client snapshot list --output-format json |
         client jq -r --arg id "$1" '.[] | select(."backup-id" == $id)
-            | "vm/\(."backup-id")/\(."backup-time" | todate)"'
+            | "\(."backup-type")/\(."backup-id")/\(."backup-time" | todate)"'
 }
 
 count() {
@@ -111,6 +111,30 @@ data_size() {
         --entrypoint du pbs-proxy-test-pbs-client -sk /data | cut -f1
 }
 
+# container <id> <client options>: backs up a directory like a container.
+container() {
+    id=$1
+    shift
+    client proxmox-backup-client backup root.pxar:/tmp/root pct.conf:/etc/hostname \
+        --backup-type ct --backup-id "$id" "$@"
+}
+
+# restore_container <snapshot> <client options>: restores and compares it.
+restore_container() {
+    snapshot=$1
+    shift
+    client rm -rf /tmp/restored
+    client proxmox-backup-client restore "$snapshot" "$@" /tmp/restored --keyfile "$key"
+    client diff -r --no-dereference /tmp/root /tmp/restored || fail "$snapshot differs"
+    for directory in root restored; do
+        client sh -c "cd /tmp/$directory && find . -type d -printf '%p %m %U:%G %T@\n' \
+            -o -printf '%p %m %U:%G %T@ %s %l\n' | sort" \
+            > ".testenv/$directory"
+    done
+    cmp .testenv/root .testenv/restored || fail "$snapshot has other attributes"
+    client rm -rf /tmp/restored
+}
+
 client_setup() {
     use openssh backup@pbs
     client sh -ec "
@@ -159,6 +183,7 @@ use sftpgo 'backup@pbs!test'
 wait_online
 backup 100
 restore "$(snapshots 100)"
+$compose logs proxy-sftpgo | grep "retention: Europe/Berlin" || fail "time zone not known"
 echo "-- the same data again"
 backup 100
 [ "$(count 100)" = 2 ] || fail "second backup is missing"
@@ -246,7 +271,156 @@ wait_online
 backup 104 --keyfile "$key"
 restore "$(snapshots 104)" --keyfile "$key"
 
+echo "-- containers"
+client sh -ec "
+    cp -a /etc /tmp/root
+    mkdir -p /tmp/root/empty/deep
+    head -c 40M /dev/urandom > /tmp/root/random
+    truncate -s 30M /tmp/root/sparse
+    ln -s /nowhere /tmp/root/link
+    ln /tmp/root/random /tmp/root/hardlink
+    touch '/tmp/root/name with spaces \$x'
+    chown 1234:2345 /tmp/root/random
+    chmod 4711 /tmp/root/sparse
+"
+container 200 --keyfile "$key"
+snapshot=$(snapshots 200)
+restore_container "$snapshot" root.pxar
+client proxmox-backup-client restore "$snapshot" pct.conf - --keyfile "$key" |
+    client cmp - /etc/hostname || fail "configuration differs"
+client proxmox-backup-client catalog dump "$snapshot" --keyfile "$key" > .testenv/output 2>&1
+grep -q 'name with spaces' .testenv/output || fail "catalog"
+sleep 1
+echo "-- containers with separate metadata"
+container 200 --keyfile "$key" --change-detection-mode data
+snapshot=$(snapshots 200 | tail -1)
+client proxmox-backup-client snapshot files "$snapshot"
+restore_container "$snapshot" root.pxar
+container 201 --keyfile "$key" --change-detection-mode metadata
+restore_container "$(snapshots 201)" root.pxar
+if container 202; then
+    fail "unencrypted container accepted"
+fi
+
+echo "-- notes and task log"
+snapshot=$(snapshots 200 | head -1)
+notes=$(printf 'first line, za\305\274\303\263\305\202\304\207 & 100%%\nsecond line')
+client proxmox-backup-client snapshot notes update "$snapshot" "$notes"
+[ "$(client proxmox-backup-client snapshot notes show "$snapshot")" = "$notes" ] || fail "notes"
+client proxmox-backup-client snapshot upload-log "$snapshot" /etc/passwd --keyfile "$key"
+client proxmox-backup-client snapshot files "$snapshot" | grep client.log || fail "no log"
+# The signature of the manifest is still valid.
+restore_container "$snapshot" root.pxar
+
+echo "-- 12: protected backups"
+client proxmox-backup-client snapshot protected update "$snapshot" true
+if client proxmox-backup-client snapshot forget "$snapshot"; then
+    fail "protected backup deleted"
+fi
+client proxmox-backup-client prune ct/200 --keep-last 1 --dry-run
+client proxmox-backup-client prune ct/200 --keep-last 1
+[ "$(count 200)" = 2 ] || fail "retention removed a protected backup"
+client proxmox-backup-client snapshot protected update "$snapshot" false
+client proxmox-backup-client prune ct/200 --keep-last 1 --dry-run
+[ "$(count 200)" = 2 ] || fail "dry run deleted something"
+client proxmox-backup-client prune ct/200 --keep-last 1
+[ "$(snapshots 200)" != "$snapshot" ] && [ "$(count 200)" = 1 ] || fail "retention"
+restore_container "$(snapshots 200)" root.pxar
+client proxmox-backup-client snapshot forget "$(snapshots 201)"
+[ "$(count 201)" = 0 ] || fail "deleted backup is listed"
+$compose exec -T sftp-openssh sh -c '! ls /srv/sftp/data/pbs-proxy/ct/201/*T*' || fail "files left"
+
+echo "-- deleting while the SFTP server is away"
+toxic toggle openssh
+snapshot=$(snapshots 200)
+start=$(now_ms)
+if client proxmox-backup-client snapshot forget "$snapshot"; then
+    fail "deleted without a server"
+fi
+elapsed=$(($(now_ms) - start))
+echo "failed after $elapsed ms"
+[ "$elapsed" -lt 12000 ] || fail "too slow"
+[ "$(count 200)" = 1 ] || fail "backup is missing from the list"
+toxic toggle openssh
+wait_online
+
+echo "-- 11: backups of a VM and a container at once"
+client sh -c "head -c 200M /dev/urandom | dd of=$image conv=notrunc status=none"
+client sh -c "head -c 40M /dev/urandom > /tmp/root/random"
+backup 110 --keyfile "$key" &
+first=$!
+container 210 --keyfile "$key" &
+second=$!
+wait "$first" || fail "VM"
+wait "$second" || fail "container"
+restore "$(snapshots 110)" --keyfile "$key"
+restore_container "$(snapshots 210)" root.pxar
+
+echo "-- 5: the proxy is killed during a backup"
+checksum=$(client sha256sum "$image" | cut -d' ' -f1)
+client sh -c "head -c 200M /dev/urandom | dd of=$image conv=notrunc status=none"
+toxic toxic add -n slow -t bandwidth -a rate=1024 -u openssh
+before=$(client proxmox-backup-client snapshot list --output-format json)
+older=$(snapshots 110)
+(
+    sleep 5
+    # Proxmox VE waits 7 seconds, whatever else is going on.
+    start=$(now_ms)
+    client proxmox-backup-client snapshot protected update "$older" true
+    client proxmox-backup-client snapshot protected update "$older" false
+    echo "$(($(now_ms) - start))" > .testenv/elapsed
+    now_ms > .testenv/killed
+    docker kill --signal KILL "$($compose ps -q proxy-openssh)" >/dev/null
+) &
+if backup 111 --keyfile "$key"; then
+    fail "backup succeeded without a proxy"
+fi
+end=$(now_ms)
+wait
+[ "$end" -gt "$(cat .testenv/killed)" ] || fail "the backup ended before that"
+elapsed=$(cat .testenv/elapsed)
+echo "two changes during a slow backup took $elapsed ms"
+[ "$elapsed" -lt 5000 ] || fail "too slow"
+toxic toxic remove -n slow openssh
+$compose up -d proxy-openssh
+wait_online
+[ "$(client proxmox-backup-client snapshot list --output-format json)" = "$before" ] ||
+    fail "the list changed"
+[ "$(client proxmox-backup-client restore "$(snapshots 110)" drive-scsi0.img - \
+    --keyfile "$key" | sha256sum | cut -d' ' -f1)" = "$checksum" ] || fail "an older backup differs"
+restore_container "$(snapshots 210)" root.pxar
+backup 111 --keyfile "$key"
+restore "$(snapshots 111)" --keyfile "$key"
+
+echo "-- 6: the SFTP server has no space left"
+use small backup@pbs
+wait_online
+disk=/srv/sftp/data/small
+$compose exec -T sftp-openssh sh -c "head -c 40M /dev/zero > $disk/other-data"
+big=$image
+image=/tmp/small.img
+client sh -c "head -c 10M /dev/urandom > $image"
+backup 120 --keyfile "$key"
+image=$big
+if backup 121 --keyfile "$key" > .testenv/output 2>&1; then
+    fail "backup succeeded without space"
+fi
+tail -n 2 .testenv/output
+grep -q "no space left" .testenv/output || fail "the client does not show the reason"
+[ "$(count 121)" = 0 ] || fail "failed backup is listed"
+$compose exec -T sftp-openssh df -k "$disk"
+image=/tmp/small.img
+restore "$(snapshots 120)" --keyfile "$key"
+client proxmox-backup-client snapshot forget "$(snapshots 120)"
+[ "$(count 120)" = 0 ] || fail "deleted backup is listed"
+$compose exec -T sftp-openssh rm "$disk/other-data"
+client sh -c "head -c 10M /dev/urandom > $image"
+backup 122 --keyfile "$key"
+restore "$(snapshots 122)" --keyfile "$key"
+image=$big
+
 echo "-- nothing left behind"
+use openssh backup@pbs
 for directory in /srv/sftp/data/pbs-proxy; do
     left=$($compose exec -T sftp-openssh ls "$directory/.proxy/tmp")
     [ -z "$left" ] || fail "temporary files: $left"

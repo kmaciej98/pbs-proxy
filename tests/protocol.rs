@@ -10,8 +10,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use common::{KEYS, Link, SERVERS};
-use http_body_util::{BodyExt, Empty};
-use hyper::header::{AUTHORIZATION, CONNECTION, HOST, UPGRADE};
+use http_body_util::{BodyExt, Full};
+use hyper::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, UPGRADE};
 use hyper::service::service_fn;
 use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -78,6 +78,16 @@ impl Proxy {
         path: &str,
         headers: &[(&str, &str)],
     ) -> Result<hyper::Response<hyper::body::Incoming>> {
+        self.request_with("GET", path, headers, "").await
+    }
+
+    async fn request_with(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: impl Into<Bytes>,
+    ) -> Result<hyper::Response<hyper::body::Incoming>> {
         let tcp = TcpStream::connect(self.address).await?;
         let tls = TlsConnector::from(self.tls.clone())
             .connect(ServerName::try_from("pbs-proxy")?, tcp)
@@ -85,12 +95,15 @@ impl Proxy {
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
         tokio::spawn(connection.with_upgrades());
-        let mut request = Request::get(path).header(HOST, "pbs-proxy");
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, "pbs-proxy");
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
         Ok(sender
-            .send_request(request.body(Empty::<Bytes>::new())?)
+            .send_request(request.body(Full::new(body.into()))?)
             .await?)
     }
 
@@ -100,6 +113,40 @@ impl Proxy {
             .await?;
         let status = reply.status();
         Ok((status, reply.into_body().collect().await?.to_bytes().into()))
+    }
+
+    /// A request about the datastore. Returns the data or the error message.
+    async fn admin(
+        &self,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        body: impl Into<Bytes>,
+    ) -> Result<Result<Value, String>> {
+        let headers = [
+            (AUTHORIZATION.as_str(), TOKEN),
+            (CONTENT_TYPE.as_str(), content_type),
+        ];
+        let path = format!("/api2/json/admin/datastore/backup/{path}");
+        let reply = self.request_with(method, &path, &headers, body).await?;
+        let status = reply.status();
+        let body = reply.into_body().collect().await?.to_bytes();
+        if status != StatusCode::OK {
+            return Ok(Err(String::from_utf8_lossy(&body).into()));
+        }
+        Ok(Ok(serde_json::from_slice::<Value>(&body)?["data"].take()))
+    }
+
+    /// A complete backup of VM 100.
+    async fn full_backup(&self, time: i64) -> Result<()> {
+        let session = self.backup("100", time).await?;
+        let close = session.disk().await?;
+        session
+            .ok("POST", &format!("fixed_close?{close}"), "")
+            .await?;
+        session.manifest(time, SIZE).await?;
+        session.ok("POST", "finish", "").await?;
+        Ok(())
     }
 
     async fn list(&self) -> Result<Vec<Value>> {
@@ -467,5 +514,114 @@ async fn sessions_are_kept_apart() -> Result<()> {
     ensure!(status == StatusCode::OK);
     let (status, data) = reader.send("GET", &chunk, "").await?;
     ensure!(status == StatusCode::OK && data == blob(&contents()[1]));
+    Ok(())
+}
+
+/// Notes, protection, log, deleting and retention, in the forms in which Proxmox
+/// VE and the official client send them.
+#[tokio::test]
+#[ignore = "needs compose.test.yaml"]
+async fn finished_backups_can_be_managed() -> Result<()> {
+    const FORM: &str = "application/x-www-form-urlencoded";
+    const JSON: &str = "application/json";
+    let proxy = Proxy::start(24050).await?;
+    for time in 1..=5 {
+        proxy.full_backup(time).await?;
+    }
+    let query = |time| backup_query("100", time);
+    let get = async |what: &str| {
+        let path = format!("{what}?{}", query(1));
+        proxy.admin("GET", &path, FORM, "").await
+    };
+
+    // The client puts everything in the address, Proxmox VE in the body.
+    ensure!(get("notes").await? == Ok("".into()));
+    let path = format!("notes?{}&notes=one%0Atwo", query(1));
+    ensure!(proxy.admin("PUT", &path, FORM, "").await? == Ok(Value::Null));
+    ensure!(get("notes").await? == Ok("one\ntwo".into()));
+    ensure!(proxy.list().await?[0]["comment"] == "one");
+    ensure!(get("protected").await? == Ok(false.into()));
+    let protect = async |value: &str| {
+        let body = format!("{}&protected={value}", query(1));
+        proxy.admin("PUT", "protected", FORM, body).await
+    };
+    ensure!(protect("1").await? == Ok(Value::Null));
+    ensure!(get("protected").await? == Ok(true.into()));
+    ensure!(proxy.list().await?[0]["protected"] == true);
+    ensure!(protect("maybe").await?.is_err());
+    let missing = proxy.admin("PUT", "protected", FORM, query(1)).await?;
+    ensure!(missing.is_err());
+
+    let path = format!("upload-backup-log?{}", query(1));
+    let upload = async |body: Vec<u8>| {
+        let kind = "application/octet-stream";
+        proxy.admin("POST", &path, kind, body).await
+    };
+    ensure!(upload(b"no blob".to_vec()).await?.is_err());
+    ensure!(upload(blob(b"log")).await? == Ok(Value::Null));
+    ensure!(upload(blob(b"log")).await?.is_err());
+    let files = get("files").await?.unwrap_or_default();
+    let last = files.as_array().and_then(|files| files.last()).cloned();
+    ensure!(last == Some(json!({"filename": "client.log.blob"})));
+    let Ok(reader) = proxy.session(READER_PROTOCOL, &query(1)).await else {
+        anyhow::bail!("no restore session");
+    };
+    let (_, log) = reader
+        .send("GET", "download?file-name=client.log.blob", "")
+        .await?;
+    ensure!(log == blob(b"log"));
+
+    // Deleting: protected, being restored, missing, and possible.
+    let delete = async |time| {
+        let path = format!("snapshots?{}", query(time));
+        proxy.admin("DELETE", &path, FORM, "").await
+    };
+    let message = delete(1).await?.unwrap_err();
+    ensure!(message.contains("is protected"), "{message}");
+    let Ok(reader) = proxy.session(READER_PROTOCOL, &query(2)).await else {
+        anyhow::bail!("no restore session");
+    };
+    let message = delete(2).await?.unwrap_err();
+    ensure!(message.contains("is being restored"), "{message}");
+    ensure!(delete(9).await?.is_err());
+    ensure!(delete(3).await? == Ok(Value::Null));
+    ensure!(proxy.list().await?.len() == 4);
+
+    let prune = async |rules: Value| {
+        let mut body = json!({"backup-type": "vm", "backup-id": "100"});
+        for (name, value) in rules.as_object().into_iter().flatten() {
+            body[name] = value.clone();
+        }
+        let result = proxy.admin("POST", "prune", JSON, body.to_string()).await?;
+        Ok::<_, anyhow::Error>(result.map(|list| {
+            let items = list.as_array().cloned().unwrap_or_default();
+            let item = |item: &Value| (item["backup-time"].as_i64(), item["keep"] == true);
+            items.iter().map(item).collect::<Vec<_>>()
+        }))
+    };
+    let keep = |result: [bool; 4]| {
+        let times = [1, 2, 4, 5].map(Some);
+        Ok::<_, String>(times.into_iter().zip(result).collect::<Vec<_>>())
+    };
+    ensure!(prune(json!({})).await? == keep([true; 4]));
+    ensure!(prune(json!({"keep-sometimes": 1})).await?.is_err());
+    // One is protected and two is being restored.
+    let last = json!({"keep-last": 1, "dry-run": true});
+    ensure!(prune(last).await? == keep([true, true, false, true]));
+    ensure!(proxy.list().await?.len() == 4);
+    ensure!(prune(json!({"keep-last": 1})).await? == keep([true, true, false, true]));
+    ensure!(proxy.list().await?.len() == 3);
+    drop(reader);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ensure!(prune(json!({"keep-last": 1})).await?.is_ok());
+    let list = proxy.list().await?;
+    let times: Vec<_> = list.iter().map(|item| &item["backup-time"]).collect();
+    ensure!(times == [1, 5], "{times:?}");
+
+    // Another datastore, namespaces and unknown calls.
+    for path in ["snapshots?ns=x&", "gc?", "nonsense?"] {
+        let path = format!("{path}{}", query(1));
+        ensure!(proxy.admin("DELETE", &path, FORM, "").await?.is_err());
+    }
     Ok(())
 }

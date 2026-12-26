@@ -95,6 +95,14 @@ async fn serve(config: Config) -> Result<()> {
         config.listen
     );
     info!("certificate fingerprint {}", identity.fingerprint());
+    let zone = jiff::tz::TimeZone::system();
+    match zone.is_unknown() {
+        true => info!("time zone for retention: UTC, because TZ is not set or not known"),
+        false => info!(
+            "time zone for retention: {}",
+            zone.iana_name().unwrap_or("the rule in TZ")
+        ),
+    }
     if !config.require_encryption {
         info!("unencrypted backups are accepted");
     }

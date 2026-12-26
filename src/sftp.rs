@@ -98,6 +98,8 @@ pub enum Error {
         expected: u64,
         actual: u64,
     },
+    #[error("no space left on the SFTP server")]
+    Full,
     #[error("{path}: {size} bytes exceed the limit of {limit}")]
     TooLarge { path: String, size: u64, limit: u64 },
 }
@@ -269,6 +271,18 @@ impl Client {
     }
 
     async fn write_with(&self, path: &str, data: &[u8], flags: OpenFlags) -> Result<()> {
+        let result = self.try_write(path, data, flags).await;
+        // SFTP v3 has no code for a full disk, only "failure".
+        if matches!(result, Err(Error::Request { .. } | Error::Size { .. }))
+            && let Ok(Some(space)) = self.space(path).await
+            && space.available < data.len() as u64
+        {
+            return Err(Error::Full);
+        }
+        result
+    }
+
+    async fn try_write(&self, path: &str, data: &[u8], flags: OpenFlags) -> Result<()> {
         let handle = self.open(path, flags).await?;
         let written = self.write_all(&handle, data).await;
         let closed = self.close(handle).await;

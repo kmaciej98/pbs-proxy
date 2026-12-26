@@ -1,4 +1,4 @@
-//! File formats: chunks, blobs, fixed indexes and the manifest.
+//! File formats: chunks, blobs, indexes and the manifest.
 //!
 //! Chunks and blobs share one container: an 8 byte magic number, the CRC32 of
 //! the payload, for encrypted data an IV and a tag, then the payload.
@@ -17,8 +17,9 @@ pub const FIXED_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
 /// Largest disk image. While being backed up or restored, its index takes 64 MiB
 /// of memory.
 pub const MAX_IMAGE_SIZE: u64 = 8 << 40;
-/// Size of the index of the largest image.
-pub const MAX_INDEX_SIZE: u64 = FIXED_INDEX_HEADER as u64 + MAX_IMAGE_SIZE / FIXED_CHUNK_SIZE * 32;
+/// Size of the index of the largest image. An archive index may be as large,
+/// which is enough for some 6 TiB.
+pub const MAX_INDEX_SIZE: u64 = INDEX_HEADER as u64 + MAX_IMAGE_SIZE / FIXED_CHUNK_SIZE * 32;
 /// Limit for the content of a single chunk or blob.
 pub const MAX_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 /// The same including the largest header.
@@ -33,9 +34,16 @@ const ENCRYPTED: [u8; 8] = [123, 103, 133, 190, 34, 45, 76, 240];
 const ENCRYPTED_ZSTD: [u8; 8] = [230, 89, 27, 191, 11, 191, 216, 11];
 
 const FIXED_INDEX: [u8; 8] = [47, 127, 65, 237, 145, 253, 15, 205];
-const FIXED_INDEX_HEADER: usize = 4096;
+const DYNAMIC_INDEX: [u8; 8] = [28, 145, 78, 165, 25, 186, 179, 205];
+const INDEX_HEADER: usize = 4096;
+/// Entry of a dynamic index: end offset and digest.
+const DYNAMIC_ENTRY: usize = 8 + 32;
 
 pub const MANIFEST_NAME: &str = "index.json.blob";
+/// Marks a backup that must not be deleted.
+pub const PROTECTED_NAME: &str = ".protected";
+/// The task log, uploaded after the backup is finished.
+pub const LOG_NAME: &str = "client.log.blob";
 /// The backup key, encrypted with the master key of the owner.
 const MASTER_KEY_NAME: &str = "rsa-encrypted.key.blob";
 
@@ -85,6 +93,12 @@ impl<'a> Blob<'a> {
     }
 }
 
+/// Wraps data in an unencrypted, uncompressed blob.
+pub fn encode_blob(data: &[u8]) -> Vec<u8> {
+    let crc = crc32fast::hash(data).to_le_bytes();
+    [&PLAIN[..], &crc, data].concat()
+}
+
 /// Checks everything about an uploaded chunk that is possible without the key.
 pub fn check_chunk(raw: &[u8], digest: &Digest, size: usize, encrypt: bool) -> Result<()> {
     let blob = Blob::parse(raw)?;
@@ -132,13 +146,13 @@ pub struct FixedIndex {
 
 impl FixedIndex {
     pub fn with_capacity(chunks: usize) -> Self {
-        let mut raw = Vec::with_capacity(FIXED_INDEX_HEADER + chunks * 32);
-        raw.resize(FIXED_INDEX_HEADER, 0);
+        let mut raw = Vec::with_capacity(INDEX_HEADER + chunks * 32);
+        raw.resize(INDEX_HEADER, 0);
         Self { raw }
     }
 
     pub fn set(&mut self, position: usize, digest: &Digest) {
-        let start = FIXED_INDEX_HEADER + position * 32;
+        let start = INDEX_HEADER + position * 32;
         if self.raw.len() < start + 32 {
             self.raw.resize(start + 32, 0);
         }
@@ -147,22 +161,82 @@ impl FixedIndex {
 
     /// Returns the file for a disk image of `size` bytes and its checksum.
     pub fn finish(mut self, size: u64, uuid: [u8; 16], ctime: i64) -> (Vec<u8>, Digest) {
-        let checksum = sha256(&self.raw[FIXED_INDEX_HEADER..]);
-        self.raw[..8].copy_from_slice(&FIXED_INDEX);
-        self.raw[8..24].copy_from_slice(&uuid);
-        self.raw[24..32].copy_from_slice(&ctime.to_le_bytes());
-        self.raw[32..64].copy_from_slice(&checksum);
+        let checksum = sha256(&self.raw[INDEX_HEADER..]);
+        fill_header(&mut self.raw, &FIXED_INDEX, &uuid, ctime, &checksum);
         self.raw[64..72].copy_from_slice(&size.to_le_bytes());
         self.raw[72..80].copy_from_slice(&FIXED_CHUNK_SIZE.to_le_bytes());
         (self.raw, checksum)
     }
 }
 
-/// Checks that a `.fidx` file is complete and undamaged.
-pub fn check_fixed_index(raw: &[u8]) -> Result<()> {
-    ensure!(raw.starts_with(&FIXED_INDEX), "not a fixed index");
-    let digests = raw.get(FIXED_INDEX_HEADER..).context("incomplete header")?;
-    ensure!(sha256(digests) == raw[32..64], "wrong index checksum");
+/// A `.didx` file being written, for archives with chunks of any size.
+pub struct DynamicIndex {
+    raw: Vec<u8>,
+}
+
+impl Default for DynamicIndex {
+    fn default() -> Self {
+        Self {
+            raw: vec![0; INDEX_HEADER],
+        }
+    }
+}
+
+impl DynamicIndex {
+    /// Adds the next chunk, which ends at `end`.
+    pub fn push(&mut self, end: u64, digest: &Digest) -> Result<()> {
+        ensure!(
+            ((self.raw.len() + DYNAMIC_ENTRY) as u64) <= MAX_INDEX_SIZE,
+            "too many chunks"
+        );
+        self.raw.extend_from_slice(&end.to_le_bytes());
+        self.raw.extend_from_slice(digest);
+        Ok(())
+    }
+
+    /// Returns the file and its checksum.
+    pub fn finish(mut self, uuid: [u8; 16], ctime: i64) -> (Vec<u8>, Digest) {
+        let checksum = sha256(&self.raw[INDEX_HEADER..]);
+        fill_header(&mut self.raw, &DYNAMIC_INDEX, &uuid, ctime, &checksum);
+        (self.raw, checksum)
+    }
+}
+
+/// The part of the header that both kinds of index have in common.
+fn fill_header(raw: &mut [u8], magic: &[u8; 8], uuid: &[u8; 16], ctime: i64, checksum: &Digest) {
+    raw[..8].copy_from_slice(magic);
+    raw[8..24].copy_from_slice(uuid);
+    raw[24..32].copy_from_slice(&ctime.to_le_bytes());
+    raw[32..64].copy_from_slice(checksum);
+}
+
+/// Checks that an index file is complete and undamaged.
+pub fn check_index(name: &str, raw: &[u8]) -> Result<()> {
+    match name.ends_with(".didx") {
+        true => check_dynamic_index(raw),
+        false => check_fixed_index(raw),
+    }
+}
+
+/// Returns the content after the header.
+fn check_header<'a>(raw: &'a [u8], magic: &[u8; 8]) -> Result<&'a [u8]> {
+    ensure!(raw.starts_with(magic), "not an index of this type");
+    let entries = raw.get(INDEX_HEADER..).context("incomplete header")?;
+    ensure!(sha256(entries) == raw[32..64], "wrong index checksum");
+    Ok(entries)
+}
+
+fn check_dynamic_index(raw: &[u8]) -> Result<()> {
+    let entries = check_header(raw, &DYNAMIC_INDEX)?;
+    ensure!(
+        entries.len().is_multiple_of(DYNAMIC_ENTRY),
+        "incomplete entry"
+    );
+    Ok(())
+}
+
+fn check_fixed_index(raw: &[u8]) -> Result<()> {
+    let digests = check_header(raw, &FIXED_INDEX)?;
     let size = u64::from_le_bytes(raw[64..72].try_into()?);
     ensure!(
         size.div_ceil(FIXED_CHUNK_SIZE) * 32 == digests.len() as u64,
@@ -182,6 +256,26 @@ pub struct Manifest {
     #[serde(default)]
     pub unprotected: BTreeMap<String, Value>,
     pub signature: Option<String>,
+}
+
+impl Manifest {
+    /// Reads `index.json.blob`. Also returns the content of `index.json`.
+    pub fn parse(raw: &[u8]) -> Result<(Self, Vec<u8>)> {
+        let parse = || {
+            let json = Blob::parse(raw)?.decode(MAX_CHUNK_SIZE)?;
+            Ok::<_, anyhow::Error>((serde_json::from_slice(&json)?, json))
+        };
+        parse().context(MANIFEST_NAME)
+    }
+}
+
+/// Returns `index.json.blob` with other notes. They are not covered by the
+/// signature, which protects the rest.
+pub fn replace_notes(raw: &[u8], notes: &str) -> Result<Vec<u8>> {
+    let (_, json) = Manifest::parse(raw)?;
+    let mut manifest: Value = serde_json::from_slice(&json)?;
+    manifest["unprotected"]["notes"] = notes.into();
+    Ok(encode_blob(&serde_json::to_vec_pretty(&manifest)?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -265,5 +359,38 @@ mod tests {
         }
         assert!(check_fixed_index(&raw[..4096 + 32]).is_err());
         assert!(check_fixed_index(&raw[..100]).is_err());
+    }
+
+    #[test]
+    fn dynamic_index() {
+        let mut index = DynamicIndex::default();
+        index.push(100, &[1; 32]).unwrap();
+        index.push(1 << 33, &[2; 32]).unwrap();
+        let (raw, checksum) = index.finish([9; 16], 1000);
+        assert_eq!(raw.len(), 4096 + 80);
+        assert_eq!(raw[4096..4104], 100u64.to_le_bytes());
+        assert_eq!(raw[4136..4144], (1u64 << 33).to_le_bytes());
+        assert_eq!(checksum, sha256(&raw[4096..]));
+        check_index("root.pxar.didx", &raw).unwrap();
+        assert!(check_index("disk.img.fidx", &raw).is_err());
+        assert!(check_index("root.pxar.didx", &raw[..4096 + 40]).is_err());
+        assert!(check_index("root.pxar.didx", &raw[..10]).is_err());
+    }
+
+    #[test]
+    fn notes() {
+        let json = br#"{"backup-type": "vm", "backup-id": "100", "backup-time": 1,
+            "files": [], "signature": "abc", "unprotected": {"key-fingerprint": "f"}}"#;
+        let raw = replace_notes(&encode(PLAIN, json), "first\nsecond \u{17c}").unwrap();
+        let raw = replace_notes(&raw, "third \u{17c}").unwrap();
+        let (manifest, _) = Manifest::parse(&raw).unwrap();
+        assert_eq!(manifest.unprotected["notes"], "third \u{17c}");
+        assert_eq!(manifest.unprotected["key-fingerprint"], "f");
+        assert_eq!(manifest.signature.as_deref(), Some("abc"));
+
+        let none = br#"{"backup-type": "vm", "backup-id": "100", "backup-time": 1,
+            "files": []}"#;
+        replace_notes(&encode(PLAIN, none), "new").unwrap();
+        assert!(replace_notes(&encode(PLAIN, b"[]"), "new").is_err());
     }
 }

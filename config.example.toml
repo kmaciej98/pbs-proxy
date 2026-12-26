@@ -30,6 +30,6 @@ host_key = "ssh-ed25519 AAAA..."
 path = "pbs-proxy"
 
 # Defaults, change them only if needed:
-# connections = 4
+# connections = 4            # for data; one more is used for everything else
 # connect_timeout_secs = 10
 # request_timeout_secs = 30
