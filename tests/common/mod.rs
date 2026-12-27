@@ -5,8 +5,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use pbs_proxy::sftp::Config;
+use pbs_proxy::format::{Digest, sha256};
+use pbs_proxy::index::Index;
+use pbs_proxy::pool::Pool;
+use pbs_proxy::repo::Repo;
+use pbs_proxy::sftp::{Client, Config};
 use russh::keys::PublicKey;
+use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -99,4 +104,68 @@ async fn toxiproxy(method: &str, path: &str, body: &str) -> Result<()> {
     tcp.read_to_string(&mut response).await?;
     ensure!(response.starts_with("HTTP/1.1 2"), "{path}: {response}");
     Ok(())
+}
+
+/// Servers and whether to use plain SFTP v3. With that, OpenSSH refuses to
+/// rename over an existing file and SFTPGo replaces it.
+pub const VARIANTS: [(&str, bool); 3] =
+    [(SERVERS[0], false), (SERVERS[0], true), (SERVERS[1], true)];
+
+pub struct Setup {
+    pub link: Link,
+    pub config: Config,
+    pub path: String,
+    pub data: TempDir,
+}
+
+impl Setup {
+    /// A new repository path on one of the servers.
+    pub async fn new(port: u16, (server, plain): (&str, bool)) -> Result<Self> {
+        let link = Link::new(port, server).await?;
+        let config = Config {
+            plain,
+            ..link.config()?
+        };
+        Ok(Self {
+            config,
+            link,
+            path: format!("repo-{port}/nested"),
+            data: TempDir::new()?,
+        })
+    }
+
+    /// Starts the repository as after a restart, with the index in `data`.
+    pub fn open(&self, data: &Path) -> Result<(Repo, Index)> {
+        let index = Index::open(&data.join("index.db"))?;
+        let pool = Pool::new(self.config.clone(), 4);
+        Ok((Repo::new(pool, &self.path, index.clone()), index))
+    }
+
+    /// Direct access, around the proxy.
+    pub async fn client(&self) -> Result<Client> {
+        Ok(Client::connect(&self.config).await?)
+    }
+}
+
+/// An uncompressed, unencrypted chunk.
+pub fn chunk(content: &[u8]) -> (Digest, Vec<u8>) {
+    let magic = [66, 171, 56, 7, 190, 131, 112, 161];
+    let crc = crc32fast::hash(content).to_le_bytes();
+    (sha256(content), [&magic[..], &crc, content].concat())
+}
+
+pub fn chunk_path(setup: &Setup, digest: &Digest) -> String {
+    let name = hex::encode(digest);
+    format!("{}/.chunks/{}/{name}", setup.path, &name[..4])
+}
+
+pub async fn names(client: &Client, dir: &str) -> Result<Vec<String>> {
+    let entries = client.list(dir).await?;
+    let mut names: Vec<_> = entries.into_iter().map(|entry| entry.name).collect();
+    names.sort();
+    Ok(names)
+}
+
+pub fn error<T>(result: Result<T>) -> String {
+    format!("{:#}", result.err().expect("should fail"))
 }

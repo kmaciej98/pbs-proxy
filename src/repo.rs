@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use aws_lc_rs::rand;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard, OwnedRwLockReadGuard, RwLock};
 use tracing::{debug, info, warn};
 
 use crate::format::{
@@ -31,6 +31,10 @@ use crate::pool::Pool;
 use crate::sftp::{self, Client, Space};
 use crate::snapshot::Snapshot;
 
+mod jobs;
+
+pub use jobs::{MIN_AGE, Message, Task};
+
 const FORMAT_VERSION: u32 = 1;
 /// How often to look after the server, and how often if it is away.
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -38,6 +42,8 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// Pause before using a new connection in place of a broken one.
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_META_FILE: u64 = 4096;
+/// How long a running job may take to stop. Clients wait two minutes.
+const JOB_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -49,7 +55,7 @@ pub enum Status {
     Blocked(String),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct RepoFile {
     format: u32,
     id: String,
@@ -78,6 +84,11 @@ pub struct Repo {
     /// tells whether it has been opened since the start.
     opened: AsyncMutex<bool>,
     in_use: Arc<Mutex<Vec<Snapshot>>>,
+    /// Shared by everything that writes or deletes backups. A job, see `run`,
+    /// has it for itself.
+    writers: Arc<RwLock<()>>,
+    /// Writers waiting for a job, which then ends early.
+    waiting: Arc<AtomicUsize>,
 }
 
 /// Keeps a backup from being deleted while it is read. There may be several for
@@ -100,12 +111,22 @@ impl Drop for InUse {
 /// not touched as long as one of these exists.
 pub struct Upload {
     pub dir: String,
-    _active: ActiveGuard,
+    _active: Counted,
+    _writer: Writer,
 }
 
-struct ActiveGuard(Arc<AtomicUsize>);
+type Writer = OwnedRwLockReadGuard<()>;
 
-impl Drop for ActiveGuard {
+struct Counted(Arc<AtomicUsize>);
+
+impl Counted {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for Counted {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -121,6 +142,8 @@ impl Repo {
             active: Arc::default(),
             opened: AsyncMutex::new(false),
             in_use: Arc::default(),
+            writers: Arc::default(),
+            waiting: Arc::default(),
         }
     }
 
@@ -241,7 +264,11 @@ impl Repo {
                 match client.size(&self.path(".chunks")).await {
                     Err(err) if err.is_not_found() => {}
                     Err(err) => return Err(err.into()),
-                    Ok(_) => bail!("{} has chunks but no .proxy/repo.json", self.root),
+                    Ok(_) => bail!(
+                        "{} has chunks but no .proxy/repo.json; \
+                         if it is the right directory, run `pbs-proxy reindex`",
+                        self.root
+                    ),
                 }
                 self.lock(client).await?;
                 let marker = Marker {
@@ -258,7 +285,7 @@ impl Repo {
             }
             (None, Some(_)) => bail!(
                 "{} holds a repository the local index knows nothing about; \
-                 use another sftp.path or restore the data directory",
+                 if it is the right one, run `pbs-proxy reindex`",
                 self.root
             ),
             (Some(_), None) => bail!("{} is missing", self.path(".proxy/repo.json")),
@@ -293,7 +320,7 @@ impl Repo {
             Ok(owner) if owner == instance.as_bytes() => Ok(()),
             Ok(_) => bail!(
                 "another installation of pbs-proxy uses this repository; \
-                 if it is gone for good, delete {path} on the SFTP server"
+                 if it is gone for good, run `pbs-proxy reindex --take-over`"
             ),
             Err(err) if err.is_not_found() => bail!("{path} is missing"),
             Err(err) => Err(err.into()),
@@ -312,7 +339,7 @@ impl Repo {
         if remote.id != marker.repository || !known {
             bail!(
                 "the repository and the local index do not match; one of them was \
-                 replaced or restored from an older copy"
+                 replaced or restored from an older copy; run `pbs-proxy reindex`"
             );
         }
         if remote.epoch != marker.epoch {
@@ -357,8 +384,8 @@ impl Repo {
             },
             result => result?,
         };
-        let file: RepoFile =
-            serde_json::from_slice(&data).with_context(|| format!("{path} is damaged"))?;
+        let file: RepoFile = serde_json::from_slice(&data)
+            .with_context(|| format!("{path} is damaged; run `pbs-proxy reindex`"))?;
         ensure!(
             file.format == FORMAT_VERSION,
             "{path} has the unknown format {}",
@@ -374,9 +401,10 @@ impl Repo {
         for entry in client.list(&tmp).await? {
             let path = format!("{tmp}/{}", entry.name);
             debug!("removing {path}");
-            match entry.is_dir {
-                true => remove_dir_with_files(client, &path).await?,
-                false => client.remove(&path).await?,
+            // Not every server tells which of them are directories.
+            match client.remove(&path).await {
+                Err(_) if client.is_alive() => remove_dir_with_files(client, &path).await?,
+                result => result?,
             }
         }
         Ok(())
@@ -389,13 +417,8 @@ impl Repo {
         let dir = self.path(&snapshot.to_string());
         let path = format!("{dir}/{MANIFEST_NAME}");
         let mut names = list_names(client, &dir).await?;
-        // Without atomic replacement there is a moment with only the new one.
-        if state == State::Changing
-            && !names.iter().any(|name| name == MANIFEST_NAME)
-            && names.contains(&format!("{MANIFEST_NAME}.new"))
-        {
-            client.rename(&format!("{path}.new"), &path).await?;
-            names.push(MANIFEST_NAME.into());
+        if state == State::Changing {
+            recover_manifest(client, &dir, &mut names).await?;
         }
         let has = |name: &str| names.iter().any(|other| other == name);
 
@@ -455,8 +478,27 @@ impl Repo {
         Ok(opened)
     }
 
+    /// Waits until no job is running. A job has less priority and stops soon.
+    async fn enter(&self) -> Result<Writer> {
+        self.ensure_not_offline()?;
+        if let Ok(writer) = self.writers.clone().try_read_owned() {
+            return Ok(writer);
+        }
+        // `reindex` must not be stopped if nothing works without it.
+        ensure!(
+            self.status() == Status::Online,
+            "`reindex` or another command is running, try again later"
+        );
+        let _waiting = Counted::new(&self.waiting);
+        let writer = self.writers.clone().read_owned();
+        tokio::time::timeout(JOB_STOP_TIMEOUT, writer)
+            .await
+            .context("`check`, `gc` or `reindex` is still running")
+    }
+
     /// Prepares for a new backup. Also returns the previous one of the group.
     pub async fn begin(&self, snapshot: &Snapshot) -> Result<(Upload, Option<InUse>)> {
+        let writer = self.enter().await?;
         // As long as this is held, nothing gets deleted.
         let _opened = self.prepare().await?;
         let group = snapshot.group.clone();
@@ -481,10 +523,10 @@ impl Repo {
         client.create_dir(&dir).await?;
         client.release();
 
-        self.active.fetch_add(1, Ordering::SeqCst);
         let upload = Upload {
             dir,
-            _active: ActiveGuard(self.active.clone()),
+            _active: Counted::new(&self.active),
+            _writer: writer,
         };
         Ok((upload, previous))
     }
@@ -492,6 +534,7 @@ impl Repo {
     /// Changes backups one after another, up to the first error. Do not cancel
     /// this, or the index is out of date until the next check.
     pub async fn change(&self, snapshots: &[Snapshot], change: &Change) -> Result<()> {
+        let _writer = self.enter().await?;
         let _opened = self.prepare().await?;
         let client = self.pool.control().await?;
         let mut result = Ok(());
@@ -784,6 +827,19 @@ async fn write_or_remove(client: &Client, path: &str, data: &[u8]) -> sftp::Resu
         let _ = client.remove(path).await;
     }
     result
+}
+
+/// Completes the replacement of a manifest. Without atomic replacement there is a
+/// moment with only the new one.
+async fn recover_manifest(client: &Client, dir: &str, names: &mut Vec<String>) -> sftp::Result<()> {
+    let path = format!("{dir}/{MANIFEST_NAME}");
+    if !names.iter().any(|name| name == MANIFEST_NAME)
+        && names.contains(&format!("{MANIFEST_NAME}.new"))
+    {
+        client.rename(&format!("{path}.new"), &path).await?;
+        names.push(MANIFEST_NAME.into());
+    }
+    Ok(())
 }
 
 /// Names of the files in a directory, none if it does not exist.

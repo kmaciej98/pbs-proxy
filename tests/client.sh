@@ -14,10 +14,10 @@ fail() {
     exit 1
 }
 
-# run_in <service> <command>: runs it connected to the proxy "$target".
+# run_in <service> <command>: runs it connected to the server "$host".
 run_in() {
     $compose exec -T \
-        -e PBS_REPOSITORY="$user@proxy-$target:backup" \
+        -e PBS_REPOSITORY="$user@$host:backup" \
         -e PBS_FINGERPRINT="$fingerprint" \
         "$@"
 }
@@ -28,6 +28,7 @@ client() {
 
 use() {
     target=$1
+    host=proxy-$target
     user=$2
     fingerprint=$($compose exec -T "proxy-$target" /usr/local/bin/pbs-proxy fingerprint)
 }
@@ -366,7 +367,7 @@ sent() {
     cat .testenv/output
     size=$(sed -n "s/^$1: had to backup .*(compressed \(.*\)) in .*/\1/p" .testenv/output)
     case $size in
-        *" KiB") ;;
+        *" B" | *" KiB") ;;
         *" MiB") [ "${size%%[. ]*}" -le "$2" ] || fail "$1: sent too much" ;;
         *) fail "$1: size unknown" ;;
     esac
@@ -436,6 +437,150 @@ restore_container "$(snapshots 210)" root.pxar
 backup 111 --keyfile "$key"
 restore "$(snapshots 111)" --keyfile "$key"
 
+# proxy <command>: runs a command of the proxy.
+proxy() {
+    $compose exec -T "proxy-$target" pbs-proxy "$@"
+}
+
+# Runs a command in the repository on the SFTP server "openssh".
+on_server() {
+    $compose exec -T sftp-openssh sh -ec "cd /srv/sftp/data/pbs-proxy && $1"
+}
+
+# Restores everything that is left of the last tests.
+restore_all() {
+    [ "$(client proxmox-backup-client restore "$(snapshots 110)" drive-scsi0.img - \
+        --keyfile "$key" | sha256sum | cut -d' ' -f1)" = "$checksum" ] || fail "110 differs"
+    restore_container "$(snapshots 210)" root.pxar
+    restore "$(snapshots 111)" --keyfile "$key"
+}
+
+echo "-- 7: deleting backups and freeing the space"
+# The data of 106 is still needed by 105, that of 107 is not.
+client sh -c "head -c 200M /dev/urandom > /tmp/other.img"
+image=/tmp/other.img
+backup 107 --keyfile "$key"
+image=/tmp/disk.img
+client rm /tmp/other.img
+client proxmox-backup-client snapshot forget "$(snapshots 106)"
+client proxmox-backup-client snapshot forget "$(snapshots 107)"
+proxy check --read-data
+proxy gc
+proxy gc | grep "too new to be deleted" || fail "new chunks are not protected"
+size=$(on_server "du -sm . | cut -f1")
+on_server "find .chunks -type f -exec touch -d '2 days ago' {} +"
+proxy gc | grep "would delete" || fail "nothing to delete"
+[ "$(on_server "du -sm . | cut -f1")" = "$size" ] || fail "deleted without being asked to"
+proxy gc --delete
+echo "$size MiB before, $(on_server "du -sm . | cut -f1") MiB after"
+[ "$(on_server "du -sm . | cut -f1")" -lt $((size - 190)) ] || fail "too little deleted"
+proxy check --read-data
+restore_all
+
+echo "-- 8: an index cannot be read"
+index=$(on_server "ls vm/104/*/drive-scsi0.img.fidx")
+on_server "cp $index /tmp/index; printf x | dd of=$index bs=1 seek=5000 conv=notrunc status=none"
+client proxmox-backup-client snapshot forget "$(snapshots 105)"
+files=$(on_server "find .chunks -type f | wc -l")
+if proxy gc --delete > .testenv/output 2>&1; then
+    fail "went on without an index"
+fi
+grep "nothing was deleted" .testenv/output || fail "no reason given"
+[ "$(on_server "find .chunks -type f | wc -l")" = "$files" ] || fail "chunks deleted"
+on_server "cp /tmp/index $index"
+proxy gc --delete
+restore_all
+
+echo "-- 10: damaged and missing chunks"
+# The first chunks of the disk, in the order of the index.
+damaged=$(on_server "tail -c +4097 vm/111/*/drive-scsi0.img.fidx | head -c 64 | od -An -v -tx1" |
+    tr -d ' \n' | fold -w 64 | sed 's,^....,.chunks/&/&,')
+missing=${damaged#*
+}
+damaged=${damaged%%
+*}
+on_server "cp $damaged /tmp/chunk
+    printf x | dd of=$damaged bs=1 seek=5000 conv=notrunc status=none"
+for step in damaged missing; do
+    client rm -f /tmp/bad.img
+    if client proxmox-backup-client restore "$(snapshots 111)" drive-scsi0.img /tmp/bad.img \
+        --keyfile "$key" > .testenv/output 2>&1; then
+        fail "restored without an error"
+    fi
+    tail -n 1 .testenv/output
+    on_server "cp /tmp/chunk $damaged; rm -f $missing"
+    grep "chunk .* is damaged\|no such file\|No such file" .testenv/output ||
+        fail "the client does not show that a chunk is $step"
+done
+if proxy check > .testenv/output 2>&1; then
+    fail "missing chunk not found"
+fi
+cat .testenv/output
+grep -q "vm/111/.*1 chunks are missing" .testenv/output || fail "wrong report"
+# The next backup sends it again, which repairs the older one.
+backup 111 --keyfile "$key"
+proxy check --read-data
+for snapshot in $(snapshots 111); do restore "$snapshot" --keyfile "$key"; done
+client proxmox-backup-client prune vm/111 --keep-last 1
+
+echo "-- 9: the proxy has lost its data directory"
+list=$(client proxmox-backup-client snapshot list --output-format json)
+$compose rm --stop --force --volumes proxy-openssh
+$compose up -d proxy-openssh
+sleep 2
+use openssh backup@pbs
+if backup 111 --keyfile "$key" > .testenv/output 2>&1; then
+    fail "backup without an index"
+fi
+grep "pbs-proxy reindex" .testenv/output || fail "no advice"
+if proxy reindex > .testenv/output 2>&1; then
+    fail "took over without being asked to"
+fi
+grep -e "--take-over" .testenv/output || fail "no advice"
+proxy reindex --take-over
+[ "$(client proxmox-backup-client snapshot list --output-format json)" = "$list" ] ||
+    fail "the list changed"
+restore_all
+backup 111 --keyfile "$key" > .testenv/output 2>&1 || fail "backup after reindex"
+sent drive-scsi0.img 0
+proxy gc --delete
+proxy check --read-data
+client proxmox-backup-client prune vm/111 --keep-last 1
+
+echo "-- a real Proxmox Backup Server takes over"
+for id in 102 103 104; do
+    client proxmox-backup-client snapshot forget "$(snapshots $id)"
+done
+proxy gc --delete
+$compose up -d pbs
+$compose exec -T pbs timeout 60 bash -c 'until : > /dev/tcp/127.0.0.1/8007; do sleep 1; done' \
+    2>/dev/null || fail "it did not start"
+$compose exec -T sftp-openssh tar -C /srv/sftp/data/pbs-proxy --exclude ./.proxy -cf - . |
+    $compose exec -T pbs sh -ec '
+        proxmox-backup-manager datastore create backup /datastore
+        tar -xf - -C /datastore
+        chown -R backup:backup /datastore
+        proxmox-backup-manager user create backup@pbs --password "$(cat /testenv/password)"
+        proxmox-backup-manager acl update / Admin --auth-id backup@pbs
+        proxmox-backup-manager verify backup
+    ' > .testenv/output 2>&1 || { cat .testenv/output; fail "not accepted"; }
+tail -n 5 .testenv/output
+# Prints what both servers should agree on. The size differs, because verifying
+# adds its result to the manifest.
+listed() {
+    client proxmox-backup-client snapshot list --output-format json | client jq -cS \
+        'map({"backup-type", "backup-id", "backup-time", owner, comment, protected})
+            | sort_by(."backup-type", ."backup-id", ."backup-time") | .[]'
+}
+listed > .testenv/mine
+fingerprint=$($compose exec -T pbs proxmox-backup-manager cert info |
+    sed -n 's/^Fingerprint (sha256): //p')
+host=pbs
+listed > .testenv/theirs
+diff .testenv/mine .testenv/theirs || fail "it lists other backups"
+restore_all
+$compose rm --stop --force --volumes pbs
+
 echo "-- 6: the SFTP server has no space left"
 use small backup@pbs
 wait_online
@@ -457,6 +602,15 @@ image=/tmp/small.img
 restore "$(snapshots 120)" --keyfile "$key"
 client proxmox-backup-client snapshot forget "$(snapshots 120)"
 [ "$(count 120)" = 0 ] || fail "deleted backup is listed"
+# Freeing space must work even without room for a single small file.
+$compose exec -T sftp-openssh sh -c "cd $disk
+    find pbs-proxy/.chunks -type f -exec touch -d '2 days ago' {} +
+    cat /dev/zero > filler" || true
+$compose exec -T sftp-openssh df -k "$disk"
+proxy gc --delete
+left=$($compose exec -T sftp-openssh find "$disk/pbs-proxy/.chunks" -type f)
+[ -z "$left" ] || fail "chunks left: $left"
+$compose exec -T sftp-openssh rm "$disk/filler"
 $compose exec -T sftp-openssh rm "$disk/other-data"
 client sh -c "head -c 10M /dev/urandom > $image"
 backup 122 --keyfile "$key"

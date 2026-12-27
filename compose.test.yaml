@@ -102,6 +102,15 @@ services:
     volumes:
       - ./.testenv:/testenv:ro
 
+  # Gets a copy of the stored data.
+  pbs:
+    build: tests/docker/pbs
+    profiles: [client]
+    init: true
+    tmpfs: [/run]
+    volumes:
+      - ./.testenv:/testenv:ro
+
 # Build caches survive `down -v`; scripts/test.sh creates them.
 volumes:
   target:

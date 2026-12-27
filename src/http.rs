@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::channel::{Channel, Sender};
+use http_body_util::{BodyExt, Either, Full};
 use hyper::body::Incoming;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Request, Response, StatusCode};
@@ -73,8 +74,14 @@ pub fn reply_binary(data: Vec<u8>) -> Reply {
     reply(StatusCode::OK, "application/octet-stream", data.into())
 }
 
+/// A reply whose content follows through the returned sender.
+pub fn reply_stream() -> (Sender<Bytes>, Reply) {
+    let (sender, body) = Channel::new(1);
+    (sender, Response::new(Either::Right(body)))
+}
+
 fn reply(status: StatusCode, content_type: &'static str, body: Bytes) -> Reply {
-    let mut reply = Response::new(Full::new(body));
+    let mut reply = Response::new(Either::Left(Full::new(body)));
     *reply.status_mut() = status;
     reply
         .headers_mut()

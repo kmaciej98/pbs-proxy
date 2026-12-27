@@ -16,7 +16,7 @@ use hyper::service::service_fn;
 use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use pbs_proxy::api::App;
-use pbs_proxy::auth::Auth;
+use pbs_proxy::auth::{Auth, LOCAL_HEADER};
 use pbs_proxy::config::Config;
 use pbs_proxy::format::{FIXED_CHUNK_SIZE, sha256};
 use pbs_proxy::server;
@@ -36,7 +36,7 @@ struct Proxy {
     address: SocketAddr,
     tls: Arc<ClientConfig>,
     link: Link,
-    _data: TempDir,
+    data: TempDir,
 }
 
 type Answer = (StatusCode, Vec<u8>);
@@ -71,7 +71,7 @@ impl Proxy {
             address,
             tls: Arc::new(identity.client_config()?),
             link,
-            _data: data,
+            data,
         })
     }
 
@@ -360,6 +360,53 @@ async fn login_is_required() -> Result<()> {
     ensure!(status == StatusCode::OK);
     let (status, _) = proxy.get("/api2/json/admin/datastore/other/status").await?;
     ensure!(status == StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+/// The account of Proxmox VE is not enough, it takes the data directory.
+#[tokio::test]
+#[ignore = "needs compose.test.yaml"]
+async fn jobs_are_for_local_commands() -> Result<()> {
+    let proxy = Proxy::start(24070).await?;
+    proxy.full_backup(1).await?;
+    let auth = Auth::new("backup@pbs!test", "secret", proxy.data.path())?;
+    let local = auth.local_token();
+    for (headers, path, expected) in [
+        ((AUTHORIZATION.as_str(), TOKEN), "/jobs/gc?delete=true", 401),
+        ((LOCAL_HEADER, "0:00"), "/jobs/gc", 401),
+        ((LOCAL_HEADER, local.as_str()), "/jobs/other", 404),
+        ((LOCAL_HEADER, local.as_str()), "/jobs/gc?delete=maybe", 400),
+        (
+            (LOCAL_HEADER, local.as_str()),
+            "/jobs/check?read-data=true",
+            200,
+        ),
+        ((LOCAL_HEADER, local.as_str()), "/jobs/gc?delete=true", 200),
+        ((LOCAL_HEADER, local.as_str()), "/jobs/reindex", 200),
+    ] {
+        let reply = proxy.request_with("POST", path, &[headers], "").await?;
+        ensure!(
+            reply.status().as_u16() == expected,
+            "{path}: {}",
+            reply.status()
+        );
+        let body = reply.into_body().collect().await?.to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        println!("{path}: {text}");
+        if expected == 200 {
+            ensure!(
+                !text.contains("problem") && text.ends_with("\"done\"\n"),
+                "{text}"
+            );
+        }
+    }
+    // The local token is good for nothing else.
+    let headers = [(LOCAL_HEADER, local.as_str())];
+    let reply = proxy
+        .request("/api2/json/admin/datastore", &headers)
+        .await?;
+    ensure!(reply.status() == StatusCode::UNAUTHORIZED);
+    ensure!(proxy.list().await?.len() == 1);
     Ok(())
 }
 

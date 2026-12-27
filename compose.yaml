@@ -6,7 +6,7 @@ services:
       - "8007:8007"
     volumes:
       # Index, TLS certificate and ticket secret. Losing it means a new
-      # fingerprint and an unusable index.
+      # fingerprint, and the index has to be rebuilt with `reindex`.
       - data:/data
       - ./config.yaml:/etc/pbs-proxy/config.yaml:ro
       # Must be readable by user 65532.

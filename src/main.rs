@@ -7,7 +7,8 @@ use hyper::service::service_fn;
 use pbs_proxy::api::App;
 use pbs_proxy::auth::Auth;
 use pbs_proxy::config::Config;
-use pbs_proxy::{health, server, tls};
+use pbs_proxy::repo::Message;
+use pbs_proxy::{local, server, tls};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::info;
@@ -36,6 +37,25 @@ enum Command {
     Fingerprint,
     /// Check whether the server is running, for Docker.
     Healthcheck,
+    /// Check that the SFTP server has everything that the backups need.
+    Check {
+        /// Also read all stored data. This downloads everything.
+        #[arg(long)]
+        read_data: bool,
+    },
+    /// Find chunks that no backup needs any more, and free the space.
+    Gc {
+        /// Delete them instead of only showing how many there are.
+        #[arg(long)]
+        delete: bool,
+    },
+    /// Rebuild the local index from what is on the SFTP server.
+    Reindex {
+        /// Take the repository over from another installation that is gone for
+        /// good.
+        #[arg(long)]
+        take_over: bool,
+    },
 }
 
 #[tokio::main]
@@ -60,10 +80,33 @@ async fn run(args: Args) -> Result<()> {
         Command::Healthcheck => {
             // An outage of the SFTP server is reported but is no reason to
             // restart the proxy.
-            println!("{}", health::check(&config).await?);
+            println!("{}", local::health(&config).await?);
             Ok(())
         }
+        Command::Check { read_data } => {
+            run_job(&config, &format!("/jobs/check?read-data={read_data}")).await
+        }
+        Command::Gc { delete } => run_job(&config, &format!("/jobs/gc?delete={delete}")).await,
+        Command::Reindex { take_over } => {
+            run_job(&config, &format!("/jobs/reindex?take-over={take_over}")).await
+        }
     }
+}
+
+/// Lets the running server do something and shows what it says.
+async fn run_job(config: &Config, path: &str) -> Result<()> {
+    let auth = Auth::new(&config.login.user, &config.password()?, &config.data_dir)?;
+    let report = |message: &Message| match message {
+        Message::Progress(text) => eprintln!("... {text}"),
+        Message::Info(text) => println!("{text}"),
+        Message::Problem(text) => eprintln!("problem: {text}"),
+        Message::Done => {}
+    };
+    ensure!(
+        local::run(config, &auth, path, report).await?,
+        "there were problems, see above"
+    );
+    Ok(())
 }
 
 fn load_identity(config: &Config) -> Result<tls::Identity> {

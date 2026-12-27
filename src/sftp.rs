@@ -110,11 +110,11 @@ impl Error {
         matches!(self, Error::Disconnected { .. })
     }
 
-    /// The server is away, rather than refusing something.
+    /// The server cannot be used, rather than refusing a single request.
     pub fn is_outage(&self) -> bool {
-        matches!(
+        !matches!(
             self,
-            Error::Timeout { .. } | Error::Connect(_) | Error::Ssh(_) | Error::Disconnected { .. }
+            Error::Request { .. } | Error::Size { .. } | Error::TooLarge { .. } | Error::Full
         )
     }
 
@@ -146,7 +146,11 @@ pub struct Space {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
-    pub is_dir: bool,
+    /// False for directories and anything unusual, such as links.
+    pub is_file: bool,
+    pub size: u64,
+    /// Time of the last change in seconds since 1970, if the server tells.
+    pub modified: Option<u32>,
 }
 
 pub struct Client {
@@ -342,7 +346,9 @@ impl Client {
             let read = self.sftp.readdir(handle.clone());
             match self.request("readdir", read).await {
                 Ok(names) => entries.extend(names.files.into_iter().map(|file| Entry {
-                    is_dir: file.attrs.file_type().is_dir(),
+                    is_file: file.attrs.file_type().is_file(),
+                    size: file.attrs.size.unwrap_or(0),
+                    modified: file.attrs.mtime,
                     name: file.filename.to_string(),
                 })),
                 Err(Error::Request {
@@ -595,6 +601,10 @@ impl SocketGuard {
 
     fn close(&self) {
         if !self.closed.swap(true, Ordering::SeqCst) {
+            // Drop what was not sent yet. Otherwise the kernel may still deliver
+            // it minutes later, and a late "remove" could hit a chunk that was
+            // uploaded again in the meantime.
+            let _ = self.socket.set_linger(Some(Duration::ZERO));
             let _ = self.socket.shutdown(Shutdown::Both);
         }
     }

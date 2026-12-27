@@ -9,12 +9,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use bytes::Bytes;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper::{Method, Request, StatusCode};
+use hyper::{HeaderMap, Method, Request, StatusCode};
 use jiff::tz::TimeZone;
 use serde_json::{Map, Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use tracing::{info, warn};
 
 use crate::auth::{Auth, now};
@@ -23,12 +24,13 @@ use crate::config::Config;
 use crate::format::{Blob, LOG_NAME, MANIFEST_NAME, MAX_ENCODED_SIZE, Manifest, UNENCRYPTED_ERROR};
 use crate::http::{
     ApiError, ApiResult, Params, flag, param, query_params, read_body, read_params, reply_data,
+    reply_stream,
 };
 use crate::index::{Entry, Index};
 use crate::pool::Pool;
 use crate::prune::{self, Keep};
 use crate::reader::Reader;
-use crate::repo::{Change, Repo, Status};
+use crate::repo::{Change, MIN_AGE, Repo, Status, Task};
 use crate::server::Reply;
 use crate::session::{self, BACKUP_PROTOCOL, READER_PROTOCOL};
 use crate::snapshot::{Group, Snapshot};
@@ -111,10 +113,15 @@ impl App {
         let path: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
         let method = req.method().clone();
 
-        // The only two requests that need no login.
+        // The only requests that need no login or another one.
         match (&method, &path[..]) {
             (&Method::GET, ["health"]) => return Ok(reply_data(self.health())),
             (&Method::POST, ["api2", "json", "access", "ticket"]) => return self.login(req).await,
+            (&Method::POST, ["jobs", name]) => {
+                return self
+                    .clone()
+                    .start_job(name, &query_params(&req), req.headers());
+            }
             _ => {}
         }
         if !self.auth.check(req.headers(), method != Method::GET) {
@@ -193,6 +200,43 @@ impl App {
             Status::Blocked(_) => ("blocked", Some("backups are blocked, see the log")),
         };
         json!({ "sftp": sftp, "reason": reason })
+    }
+
+    /// Runs a job for a command on this machine. It ends early if the command
+    /// does.
+    fn start_job(self: Arc<Self>, name: &str, params: &Params, headers: &HeaderMap) -> ApiResult {
+        if !self.auth.is_local(headers) {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "authentication failed",
+            ));
+        }
+        let task = match name {
+            "check" => Task::Check {
+                read_data: flag(params, "read-data")?,
+            },
+            "reindex" => Task::Reindex {
+                take_over: flag(params, "take-over")?,
+            },
+            "gc" => Task::Gc {
+                delete: flag(params, "delete")?,
+                min_age: MIN_AGE,
+            },
+            _ => return Err(not_supported(&Method::POST, name)),
+        };
+        let (output, mut messages) = mpsc::unbounded_channel();
+        tokio::spawn(async move { self.repo.run(task, self.owner(), output).await });
+        let (mut sender, reply) = reply_stream();
+        tokio::spawn(async move {
+            while let Some(message) = messages.recv().await {
+                let mut line = serde_json::to_vec(&message).unwrap_or_default();
+                line.push(b'\n');
+                if sender.send_data(Bytes::from(line)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(reply)
     }
 
     async fn login(&self, req: Request<Incoming>) -> ApiResult {

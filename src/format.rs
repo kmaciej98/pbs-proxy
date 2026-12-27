@@ -25,6 +25,9 @@ pub const MAX_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 /// The same including the largest header.
 pub const MAX_ENCODED_SIZE: usize = MAX_CHUNK_SIZE + ENCRYPTED_HEADER;
 
+/// The smallest possible chunk or blob, one without content.
+pub const MIN_ENCODED_SIZE: usize = HEADER;
+
 const HEADER: usize = 8 + 4;
 const ENCRYPTED_HEADER: usize = HEADER + 16 + 16;
 
@@ -118,6 +121,16 @@ pub fn check_chunk(raw: &[u8], digest: &Digest, size: usize, encrypt: bool) -> R
         data.len()
     );
     ensure!(sha256(&data) == *digest, "the content has another digest");
+    Ok(())
+}
+
+/// Checks a stored chunk, whose size is not known.
+pub fn check_stored_chunk(raw: &[u8], digest: &Digest) -> Result<()> {
+    let blob = Blob::parse(raw)?;
+    ensure!(
+        blob.encrypted || sha256(&blob.decode(MAX_CHUNK_SIZE)?) == *digest,
+        "the content has another digest"
+    );
     Ok(())
 }
 
@@ -334,6 +347,36 @@ pub struct ManifestFile {
     pub crypt_mode: String,
     pub size: u64,
     pub csum: String,
+}
+
+impl ManifestFile {
+    pub fn is_index(&self) -> bool {
+        is_index(&self.filename)
+    }
+
+    /// Checks that `raw` is the undamaged content of this file. This hashes all
+    /// of it, so keep it off the async threads.
+    pub fn check(&self, raw: &[u8]) -> Result<()> {
+        let (size, checksum) = if self.is_index() {
+            check_index(&self.filename, raw)?;
+            // The size of an image is not covered by the checksum in the index.
+            let size = index_chunks(raw).map(|(_, size)| size).sum();
+            (size, hex::encode(&raw[32..64]))
+        } else {
+            Blob::parse(raw)?;
+            (raw.len() as u64, hex::encode(sha256(raw)))
+        };
+        ensure!(
+            size == self.size && checksum == self.csum,
+            "it differs from the manifest"
+        );
+        Ok(())
+    }
+}
+
+/// Whether a file lists chunks.
+pub fn is_index(name: &str) -> bool {
+    name.ends_with(".fidx") || name.ends_with(".didx")
 }
 
 fn crypt_mode_none() -> String {

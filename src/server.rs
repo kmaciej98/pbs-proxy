@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::Full;
+use http_body_util::channel::Channel;
+use http_body_util::{Either, Full};
 use hyper::body::Incoming;
 use hyper::service::Service;
 use hyper::{Request, Response};
@@ -20,7 +21,8 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause after a failed `accept`, e.g. when out of file descriptors.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(200);
 
-pub type Reply = Response<Full<Bytes>>;
+/// Complete, or sent bit by bit while a long task runs.
+pub type Reply = Response<Either<Full<Bytes>, Channel<Bytes>>>;
 
 /// Limits what clients can use up before they log in. Backup and restore sessions
 /// do not count.

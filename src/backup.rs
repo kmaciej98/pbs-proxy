@@ -24,7 +24,7 @@ use crate::auth::now;
 use crate::format::{
     Blob, Digest, DynamicIndex, FIXED_CHUNK_SIZE, FixedIndex, MANIFEST_NAME, MAX_CHUNK_SIZE,
     MAX_ENCODED_SIZE, MAX_IMAGE_SIZE, MAX_INDEX_SIZE, Manifest, ManifestFile, UNENCRYPTED_ERROR,
-    check_chunk, check_index, image_size, index_chunks, is_never_encrypted, parse_digest, sha256,
+    check_chunk, image_size, index_chunks, is_never_encrypted, parse_digest, sha256,
 };
 use crate::http::{
     ApiError, ApiResult, Params, discard_body, number, param, query_params, read_body,
@@ -249,12 +249,10 @@ impl Backup {
     /// Reads an index of the previous backup and takes note of its chunks.
     async fn previous_index(&self, name: &str) -> Result<Vec<u8>> {
         check_file_name(name)?;
+        let file = self.previous_file(name).await?;
+        ensure!(file.is_index(), "{name} is not an index");
         let raw = self.load_previous(name, MAX_INDEX_SIZE).await?;
-        // Hashing takes a while, keep it off the async threads.
-        let checked = tokio::task::spawn_blocking({
-            let name = name.to_string();
-            move || check_index(&name, &raw).map(|()| raw)
-        });
+        let checked = tokio::task::spawn_blocking(move || file.check(&raw).map(|()| raw));
         let raw = checked
             .await
             .context("checking an index")?
@@ -264,13 +262,6 @@ impl Backup {
             return Ok(raw);
         }
 
-        // The size of an image is not covered by the checksum in the index.
-        let size: u64 = index_chunks(&raw).map(|(_, size)| size).sum();
-        let file = self.previous_file(name).await?;
-        ensure!(
-            file.size == size && file.csum == hex::encode(&raw[32..64]),
-            "previous {name} is damaged: it differs from the manifest"
-        );
         let mut chunks = index_chunks(&raw);
         loop {
             let batch: Vec<_> = chunks.by_ref().take(LOOKUP_BATCH).collect();
@@ -780,6 +771,7 @@ pub async fn speedtest(req: Request<Incoming>) -> Result<Reply, Infallible> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::check_index;
 
     const CHUNK: u64 = FIXED_CHUNK_SIZE;
 

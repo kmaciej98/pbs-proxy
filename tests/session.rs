@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty, Full};
+use http_body_util::{BodyExt, Either, Empty, Full};
 use hyper::body::Incoming;
 use hyper::client::conn::http1::SendRequest;
 use hyper::header::{CONNECTION, HOST, UPGRADE};
@@ -124,7 +124,7 @@ fn upgrade(req: Request<Incoming>, ended: mpsc::UnboundedSender<bool>) -> Reply 
             reply
         }
         Err(err) => {
-            let mut reply = Response::new(Full::new(err.to_string().into()));
+            let mut reply = Response::new(Either::Left(Full::new(err.to_string().into())));
             *reply.status_mut() = StatusCode::BAD_REQUEST;
             reply
         }
@@ -134,7 +134,7 @@ fn upgrade(req: Request<Incoming>, ended: mpsc::UnboundedSender<bool>) -> Reply 
 /// Returns the request body unchanged.
 async fn echo(req: Request<Incoming>) -> Result<Reply, hyper::Error> {
     let body = req.into_body().collect().await?.to_bytes();
-    Ok(Response::new(Full::new(body)))
+    Ok(Response::new(Either::Left(Full::new(body))))
 }
 
 /// Sends `data` in one stream and returns the echoed body.

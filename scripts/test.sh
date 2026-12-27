@@ -68,6 +68,7 @@ $compose run --rm rust cargo test --locked -- --include-ignored --show-output --
 
 echo "== official client"
 $compose up -d --build proxy-openssh proxy-sftpgo proxy-small pbs-client qemu
+$compose build pbs
 sh tests/client.sh
 
 echo "== all tests passed"

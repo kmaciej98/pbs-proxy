@@ -54,6 +54,17 @@ impl Snapshot {
     }
 }
 
+impl Group {
+    /// The backup in the directory `name`, unless that is something else.
+    pub fn snapshot(&self, name: &str) -> Option<Snapshot> {
+        let time = name.parse::<jiff::Timestamp>().ok()?.as_second();
+        (time > 0 && rfc3339(time) == name).then(|| Snapshot {
+            group: self.clone(),
+            time,
+        })
+    }
+}
+
 impl fmt::Display for Group {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}", self.kind, self.id)
@@ -127,6 +138,21 @@ mod tests {
             (253_402_300_799, "9999-12-31T23:59:59Z"),
         ] {
             assert_eq!(rfc3339(time), text);
+            let group = Group::new("vm", "100").unwrap();
+            let snapshot = group.snapshot(text);
+            let valid = (1..253_402_207_200).contains(&time); // what jiff supports
+            assert_eq!(snapshot.map(|s| s.time), valid.then_some(time));
+        }
+        let group = Group::new("vm", "100").unwrap();
+        for name in [
+            "owner",
+            "2026-01-31T12:00:00",
+            "2026-01-31T12:00:00+00:00",
+            "2026-01-31T12:00:00.5Z",
+            "2026-02-31T12:00:00Z",
+            "2026-01-31T12:00:00Z.old",
+        ] {
+            assert_eq!(group.snapshot(name), None, "{name}");
         }
     }
 

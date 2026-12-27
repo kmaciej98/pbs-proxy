@@ -3,6 +3,7 @@
 //! It answers lists and status while the server is away and tells which chunks
 //! need no upload. The SFTP server remains the source of truth.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -178,6 +179,72 @@ impl Index {
         .await
     }
 
+    /// Digests from `first` to `last` with the size of the chunks.
+    pub async fn chunks(&self, first: Digest, last: Digest) -> Result<HashMap<Digest, u64>> {
+        self.call(move |db| {
+            let mut query =
+                db.prepare_cached("SELECT digest, size FROM chunks WHERE digest BETWEEN ? AND ?")?;
+            let rows = query.query_map([first, last], |row| {
+                Ok((row.get(0)?, row.get::<_, i64>(1)? as u64))
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .await
+    }
+
+    /// Up to `limit` digests after `last`, in order.
+    pub async fn next_chunks(&self, last: Option<Digest>, limit: u32) -> Result<Vec<Digest>> {
+        self.call(move |db| {
+            let mut query = db.prepare_cached(
+                "SELECT digest FROM chunks WHERE digest > ? ORDER BY digest LIMIT ?",
+            )?;
+            // Everything sorts after the empty digest.
+            let last = last.as_ref().map_or(&[][..], |last| last);
+            let rows = query.query_map(params![last, limit], |row| row.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .await
+    }
+
+    /// Forgets some chunks, then records others. An existing one gets the new
+    /// size.
+    pub async fn update_chunks(&self, remove: Vec<Digest>, add: Vec<(Digest, u64)>) -> Result<()> {
+        if remove.is_empty() && add.is_empty() {
+            return Ok(());
+        }
+        let used = self.used.clone();
+        let total = move |db: &Transaction| {
+            let mut removed = 0;
+            let mut query = db.prepare("DELETE FROM chunks WHERE digest = ? RETURNING size")?;
+            for digest in remove.iter().chain(add.iter().map(|(digest, _)| digest)) {
+                let size: Option<i64> = query.query_row([digest], |row| row.get(0)).optional()?;
+                removed += size.unwrap_or(0) as u64;
+            }
+            let mut query = db.prepare("INSERT INTO chunks VALUES (?, ?)")?;
+            for (digest, size) in &add {
+                query.execute(params![digest, *size as i64])?;
+            }
+            let added: u64 = add.iter().map(|(_, size)| size).sum();
+            Ok((removed, added))
+        };
+        let (removed, added) = self.durable(total).await?;
+        used.fetch_add(added, Ordering::Relaxed);
+        used.fetch_sub(removed, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Replaces everything known about backups and the repository.
+    pub async fn replace(&self, entries: Vec<Entry>, marker: Marker) -> Result<()> {
+        self.durable(move |db| {
+            db.execute("DELETE FROM snapshots", [])?;
+            for entry in &entries {
+                insert(db, entry, State::Complete)?;
+            }
+            store_marker(db, &marker)
+        })
+        .await
+    }
+
     pub async fn marker(&self) -> Result<Option<Marker>> {
         self.call(|db| {
             let Some(repository) = get(db, "repository")? else {
@@ -193,12 +260,7 @@ impl Index {
     }
 
     pub async fn set_marker(&self, marker: Marker) -> Result<()> {
-        self.durable(move |db| {
-            set(db, "repository", &marker.repository)?;
-            set(db, "epoch", &marker.epoch)?;
-            set(db, "pending_epoch", &marker.pending)
-        })
-        .await
+        self.durable(move |db| store_marker(db, &marker)).await
     }
 
     /// Returns the ID of this installation, storing `new` on first use.
@@ -232,24 +294,8 @@ impl Index {
     /// Announces a backup that is about to appear on the server. It stays
     /// hidden until `save_snapshot`.
     pub async fn announce_snapshot(&self, entry: Entry) -> Result<()> {
-        self.durable(move |db| {
-            db.execute(
-                "INSERT INTO snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![
-                    entry.snapshot.group.kind,
-                    entry.snapshot.group.id,
-                    entry.snapshot.time,
-                    entry.owner,
-                    entry.manifest,
-                    entry.manifest_size as i64,
-                    State::Announced as i64,
-                    entry.protected,
-                    entry.has_log,
-                ],
-            )?;
-            Ok(())
-        })
-        .await
+        self.durable(move |db| insert(db, &entry, State::Announced))
+            .await
     }
 
     /// Announces a change to a backup.
@@ -380,6 +426,28 @@ impl Index {
     }
 }
 
+fn insert(db: &Connection, entry: &Entry, state: State) -> Result<()> {
+    db.prepare_cached("INSERT INTO snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+        .execute(params![
+            entry.snapshot.group.kind,
+            entry.snapshot.group.id,
+            entry.snapshot.time,
+            entry.owner,
+            entry.manifest,
+            entry.manifest_size as i64,
+            state as i64,
+            entry.protected,
+            entry.has_log,
+        ])?;
+    Ok(())
+}
+
+fn store_marker(db: &Connection, marker: &Marker) -> Result<()> {
+    set(db, "repository", &marker.repository)?;
+    set(db, "epoch", &marker.epoch)?;
+    set(db, "pending_epoch", &marker.pending)
+}
+
 fn get(db: &Connection, key: &str) -> Result<Option<String>> {
     Ok(db
         .prepare_cached("SELECT value FROM meta WHERE key = ?")?
@@ -490,6 +558,36 @@ mod tests {
         index.forget_snapshot(snapshot.clone()).await.unwrap();
         assert!(index.snapshot(&snapshot).await.unwrap().is_none());
         assert!(index.set_state(snapshot, State::Changing).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn corrections() {
+        let index = Index::open(Path::new(":memory:")).unwrap();
+        for number in 1..=4 {
+            index.add_chunk([number; 32], 100).await.unwrap();
+        }
+        let add = vec![([2; 32], 50), ([5; 32], 7)];
+        let remove = vec![[1; 32], [9; 32]];
+        index.update_chunks(remove, add).await.unwrap();
+        assert_eq!(index.used(), 257);
+        let chunks = index.chunks([2; 32], [3; 32]).await.unwrap();
+        assert_eq!(chunks, [([2; 32], 50), ([3; 32], 100)].into());
+        let next = index.next_chunks(None, 2).await.unwrap();
+        assert_eq!(next, [[2; 32], [3; 32]]);
+        let next = index.next_chunks(Some([3; 32]), 9).await.unwrap();
+        assert_eq!(next, [[4; 32], [5; 32]]);
+
+        index.announce_snapshot(entry("100", 1)).await.unwrap();
+        let marker = Marker {
+            repository: "new".into(),
+            ..Marker::default()
+        };
+        let entries = vec![entry("101", 1), entry("101", 2)];
+        index.replace(entries, marker.clone()).await.unwrap();
+        assert_eq!(index.marker().await.unwrap(), Some(marker));
+        let list = index.snapshots(None, None).await.unwrap();
+        assert!(list.len() == 2 && list[0].snapshot.group.id == "101");
+        assert!(index.unsettled().await.unwrap().is_empty());
     }
 
     #[tokio::test]

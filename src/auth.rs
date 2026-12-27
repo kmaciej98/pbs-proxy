@@ -16,6 +16,8 @@ use crate::tls::write_new;
 
 const COOKIE_NAME: &str = "PBSAuthCookie";
 const CSRF_HEADER: &str = "CSRFPreventionToken";
+/// Sent by commands that run next to the server.
+pub const LOCAL_HEADER: &str = "PBS-Proxy-Local";
 const TICKET_LIFETIME: i64 = 2 * 3600;
 /// Tolerated if the clock was set back after a ticket was issued.
 const CLOCK_SKEW: i64 = 300;
@@ -97,6 +99,23 @@ impl Auth {
                 .get(CSRF_HEADER)
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|value| self.is_valid_csrf_token(value))
+    }
+
+    /// Proves access to the data directory. The account used by Proxmox VE is not
+    /// enough for commands that work on the whole repository.
+    pub fn local_token(&self) -> String {
+        let time = format!("{:08X}", now());
+        format!("{time}:{}", self.sign(&format!("LOCAL:{time}")))
+    }
+
+    pub fn is_local(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get(LOCAL_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split_once(':'))
+            .is_some_and(|(time, signature)| {
+                self.is_signed(&format!("LOCAL:{time}"), signature) && is_fresh(time)
+            })
     }
 
     fn is_token(&self) -> bool {
@@ -209,6 +228,12 @@ mod tests {
             false
         ));
         assert!(!auth.check(&HeaderMap::new(), false));
+
+        assert!(auth.is_local(&headers(&[(LOCAL_HEADER, &auth.local_token())])));
+        for wrong in [&ticket, &csrf_token, "", "0:"] {
+            assert!(!auth.is_local(&headers(&[(LOCAL_HEADER, wrong)])));
+        }
+        assert!(!auth.is_local(&both));
     }
 
     #[test]
