@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Builds the image for a release and pushes it to ghcr.io. Publish a release with a tag such as 1.2.3 to start it; the
+# version of the program is taken from the tag.
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Version from the tag
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          number='(0|[1-9][0-9]*)'
+          if [[ ! "$TAG" =~ ^$number\.$number\.$number$ ]]; then
+            echo "The tag '$TAG' is not a version such as 1.2.3 (no v in front)." >&2
+            exit 1
+          fi
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Builds from scratch: nothing from a cache ends up in what people download. The image that passes the tests is the
+      # one that is published. It is a plain image, because the attestation is made in the next job.
+      - name: Build and test the image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: sudo VERSION="$VERSION" BUILDX_NO_DEFAULT_ATTESTATIONS=1 CARGO_BUILD_JOBS=4 scripts/test.sh
+
+      - name: Check the version and save the image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          built=$(docker run --rm pbs-proxy --version)
+          if [ "$built" != "pbs-proxy $VERSION" ]; then
+            echo "The image says '$built', the tag $VERSION." >&2
+            exit 1
+          fi
+          docker save pbs-proxy | gzip > image.tar.gz
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: image.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  # Only this job may push images, and it runs no code of the repository.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+
+      - name: Sign in to ghcr.io
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: docker login ghcr.io --username "$ACTOR" --password-stdin <<< "$TOKEN"
+
+      - name: Push the image
+        id: push
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          docker load < image.tar.gz
+          docker tag pbs-proxy "$IMAGE:$VERSION"
+          docker push "$IMAGE:$VERSION"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -er .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          # Only for organisations.
+          create-storage-record: false
+
+      # A fix for an older version does not become the latest one.
+      - name: Move the tag latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          latest=$(gh release list --repo "$GITHUB_REPOSITORY" --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
+          if [ "$latest" = "$VERSION" ]; then
+            docker tag "$IMAGE:$VERSION" "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+          else
+            echo "The latest release is ${latest:-not set}, so the tag latest stays."
+          fi
