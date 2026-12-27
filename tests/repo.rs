@@ -8,12 +8,14 @@ mod common;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use common::{LIMIT, Setup, VARIANTS, chunk, chunk_path, error, names};
+use common::{KEYS, LIMIT, SERVERS, Setup, VARIANTS, chunk, chunk_path, error, names};
 use pbs_proxy::format::{Manifest, encode_blob};
 use pbs_proxy::index::{Entry, Index, Marker, State};
 use pbs_proxy::repo::{Change, Repo, Status, Upload};
 use pbs_proxy::snapshot::{Group, Snapshot};
 use tempfile::TempDir;
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
 
 const MANIFEST: &[u8] = br#"{"backup-type": "vm", "backup-id": "100", "backup-time": 1,
     "files": [{"filename": "disk.img.fidx", "size": 1, "csum": ""}]}"#;
@@ -66,6 +68,40 @@ async fn notes(index: &Index, time: i64) -> Result<String> {
         .and_then(|notes| notes.as_str())
         .unwrap_or_default()
         .into())
+}
+
+/// Servers block those who keep trying a wrong password.
+#[tokio::test]
+#[ignore = "needs compose.test.yaml"]
+async fn refused_login_is_not_repeated_soon() -> Result<()> {
+    let mut setup = Setup::new(22090, VARIANTS[0]).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    setup.config.host = "127.0.0.1".into();
+    setup.config.port = listener.local_addr()?.port();
+    setup.config.key_file = Some(format!("{KEYS}/other_key").into());
+    let (repo, _) = setup.open(setup.data.path())?;
+
+    let mut connections = 0;
+    let serve = async {
+        loop {
+            let (mut client, _) = listener.accept().await?;
+            connections += 1;
+            let mut server = TcpStream::connect(SERVERS[0]).await?;
+            let _ = copy_bidirectional(&mut client, &mut server).await;
+        }
+    };
+    tokio::select! {
+        () = repo.monitor() => {}
+        result = serve => { let _: Result<()> = result; }
+        () = tokio::time::sleep(Duration::from_secs(25)) => {}
+    }
+    ensure!(connections == 1, "{connections} attempts");
+    let Status::Offline(reason) = repo.status() else {
+        panic!("{:?}", repo.status());
+    };
+    ensure!(reason.contains("key not accepted"), "{reason}");
+    ensure!(begin(&repo).await.is_err());
+    Ok(())
 }
 
 #[tokio::test]

@@ -582,10 +582,10 @@ async fn log_in(
             return Ok(());
         };
         let wants = |method| remaining_methods.contains(&method);
-        if remaining_methods.is_empty() && ssh.is_closed() {
+        if remaining_methods.is_empty() {
             return Err(match refused.last() {
                 Some(name) => Error::Login {
-                    reason: format!("the connection was closed after the {name}"),
+                    reason: format!("{name} not accepted, and nothing else is offered"),
                 },
                 None => Error::Disconnected { op: "login" },
             });
@@ -639,9 +639,20 @@ async fn answer_prompts(
     let mut password = Some(password);
     let mut answer = ssh
         .authenticate_keyboard_interactive_start(user, None)
-        .await?;
+        .await;
     loop {
-        let responses = match answer {
+        let reply = match answer {
+            // The other ways to log in report a closed connection like this.
+            Err(russh::Error::RecvError | russh::Error::SendError) => {
+                return Ok(AuthResult::Failure {
+                    remaining_methods: MethodSet::empty(),
+                    partial_success: false,
+                });
+            }
+            Err(err) => return Err(err.into()),
+            Ok(answer) => answer,
+        };
+        let responses = match reply {
             KeyboardInteractiveAuthResponse::Success => return Ok(AuthResult::Success),
             KeyboardInteractiveAuthResponse::Failure {
                 remaining_methods,
@@ -658,15 +669,19 @@ async fn answer_prompts(
                     vec![password.as_str().to_string()]
                 }
                 _ => {
+                    let reason = match password {
+                        Some(_) => "the server asks for more than a password",
+                        None => "password not accepted, or the server wants a code as well",
+                    };
                     return Err(Error::Login {
-                        reason: "the server asks for more than a password".into(),
+                        reason: reason.into(),
                     });
                 }
             },
         };
         answer = ssh
             .authenticate_keyboard_interactive_respond(responses)
-            .await?;
+            .await;
     }
 }
 

@@ -51,6 +51,7 @@ backups on an SFTP server. It is an unofficial project, see [Licence](#licence).
    mkdir pbs-proxy && cd pbs-proxy
    curl -fLO https://raw.githubusercontent.com/kmaciej98/pbs-proxy/main/compose.yaml
    curl -fL -o config.yaml https://raw.githubusercontent.com/kmaciej98/pbs-proxy/main/config.example.yaml
+   chmod 600 config.yaml
    mkdir secrets
    ssh-keygen -t ed25519 -N "" -C pbs-proxy -f secrets/ssh_key
    cat secrets/ssh_key.pub
@@ -58,15 +59,16 @@ backups on an SFTP server. It is an unofficial project, see [Licence](#licence).
 
 2. Add the public key to the SFTP account and fill in `config.yaml`. Under `login`,
    choose a long password; Proxmox VE uses it to log in to the proxy. Under `sftp`,
-   enter the key, the password of the account, or both. The host key is mandatory;
-   compare it with what your provider publishes.
+   set what the server wants: `key_file`, `password` or both. Without a key, remove
+   the line `key_file`. The host key is mandatory; compare it with what your
+   provider publishes.
 
-   Then protect both. The container runs as user 65532, which must be able to read
-   them. Later changes to `config.yaml` need `sudo`.
+   Then hand both over to user 65532, as which the container runs. Later changes to
+   `config.yaml` need `sudo`.
 
    ```bash
    sudo chown -R 65532:65532 config.yaml secrets
-   sudo chmod 600 config.yaml && sudo chmod 700 secrets
+   sudo chmod 700 secrets
    ```
 
 3. Start the proxy and print the fingerprint of its certificate.
@@ -176,6 +178,10 @@ never get to the end between two backups.
 Lists and status keep working from a local index. New backups and changes fail
 within seconds, running ones after 30 seconds without a response. The proxy
 reconnects by itself.
+
+If the server refuses the login, the proxy waits 15 minutes before it tries again,
+because many servers block those who keep trying. After correcting the settings,
+restart the proxy with `docker compose restart`.
 
 ### Messages that block backups
 

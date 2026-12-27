@@ -26,7 +26,7 @@ sftp:
   port: 22
   user: backup
   # How to log in: with a key, a password, or both if the server wants that.
-  # Leave out what it does not need.
+  # Remove what it does not need, also the line `key_file`.
   #
   # Private SSH key without a passphrase. This is the file `secrets/ssh_key` next
   # to compose.yaml, as the container sees it. To create it:

@@ -41,6 +41,9 @@ const FORMAT_VERSION: u32 = 1;
 /// How often to look after the server, and how often if it is away.
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
+/// Pause after a refused login. Servers block accounts and addresses that keep
+/// trying a wrong password.
+const REFUSED_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// Pause before using a new connection in place of a broken one.
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_META_FILE: u64 = 4096;
@@ -109,6 +112,10 @@ impl Drop for InUse {
     }
 }
 
+fn is_refused(err: &anyhow::Error) -> bool {
+    matches!(err.downcast_ref(), Some(sftp::Error::Login { .. }))
+}
+
 /// Permission to write one backup into a temporary directory. Leftovers are
 /// not touched as long as one of these exists.
 pub struct Upload {
@@ -174,12 +181,18 @@ impl Repo {
     /// have to find out that it is away.
     pub async fn monitor(&self) {
         let mut checked = None::<Instant>;
+        let mut refused = false;
         loop {
-            // A request may have found an outage since the last check.
-            let is_due = checked.is_none_or(|time| time.elapsed() >= CHECK_INTERVAL);
-            if is_due || self.status() != Status::Online {
+            let pause = match self.status() {
+                Status::Online => CHECK_INTERVAL,
+                _ if refused => REFUSED_INTERVAL,
+                // Also if a request has found an outage since the last check.
+                _ => Duration::ZERO,
+            };
+            if checked.is_none_or(|time| time.elapsed() >= pause) {
                 let mut opened = self.opened.lock().await;
-                let _ = self.check(&mut opened).await;
+                let result = self.check(&mut opened).await;
+                refused = result.is_err_and(|err| is_refused(&err));
                 checked = Some(Instant::now());
             }
             self.pool.close_idle(false);
@@ -192,6 +205,10 @@ impl Repo {
         let result = self.try_check(opened).await;
         let status = match &result {
             Ok(()) => Status::Online,
+            Err(err) if is_refused(err) => Status::Offline(format!(
+                "{err:#} (next attempt after a restart or in {} minutes)",
+                REFUSED_INTERVAL.as_secs() / 60
+            )),
             Err(err) if err.is::<sftp::Error>() => Status::Offline(format!("{err:#}")),
             Err(err) => Status::Blocked(format!("{err:#}")),
         };

@@ -134,6 +134,13 @@ impl Config {
                 set(&mut settings, key, &value).with_context(|| format!("applying {name}"))?;
             }
         }
+        for section in ["login", "sftp"] {
+            // The error below would quote the text, which may be a password.
+            ensure!(
+                !settings.get(section).is_some_and(Value::is_string),
+                "{section} must contain settings, not a text"
+            );
+        }
         let config: Self = serde_json::from_value(Value::Object(settings))
             .with_context(|| format!("invalid configuration ({path:?} and environment)"))?;
         config.check()?;
@@ -326,6 +333,8 @@ mod tests {
         assert_eq!(config.login.password.as_str(), "it's 1234567");
         assert!(!format!("{config:?}").contains("1234567"));
         for text in [
+            "login: 'x1234567'\n",
+            "sftp: 'x1234567'\n",
             "login:\n  password: 1234567\n",
             "login:\n  password: [1234567]\n",
             "login:\n  password: '1234567\n",

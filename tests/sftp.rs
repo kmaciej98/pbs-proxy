@@ -162,6 +162,7 @@ async fn logs_in_with_key_password_or_both() -> Result<()> {
         ),
     ];
     for (index, (name, server, user, expected)) in servers.into_iter().enumerate() {
+        let accepts_password = expected[1];
         let link = Link::new(21040 + index as u16, server).await?;
         for (key, password, expected) in [
             (true, None, expected[0]),
@@ -181,7 +182,12 @@ async fn logs_in_with_key_password_or_both() -> Result<()> {
                     client.size(".").await?;
                 }
                 Ok(_) => bail!("{case}: must fail"),
-                Err(Error::Login { reason }) if !expected => println!("{case}: {reason}"),
+                Err(Error::Login { reason }) if !expected => {
+                    println!("{case}: {reason}");
+                    if password == Some("wrong") && accepts_password {
+                        ensure!(reason.starts_with("password not accepted"), "{case}");
+                    }
+                }
                 Err(err) => return Err(err).context(case),
             }
         }
