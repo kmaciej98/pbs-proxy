@@ -19,7 +19,11 @@ known_hosts
 .DS_Store
 .idea/
 .vscode/
-.claude/settings.local.json
+
+# instructions for Claude
+/CLAUDE.md
+/CLAUDE.local.md
+/.claude/
 
 # local copy of config.example.yaml
 /config.yaml
