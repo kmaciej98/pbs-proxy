@@ -1,7 +1,7 @@
 # Copy to config.yaml. Every setting can also be given as an environment
 # variable: PBS_PROXY_DATASTORE, PBS_PROXY_SFTP__HOST and so on.
-# There, text that looks like a number needs extra quotes: '"1000"'. Only the
-# password is always taken as it is.
+# There, text that looks like a number needs extra quotes: '"1000"'. Only
+# passwords are always taken as they are.
 
 # Name of the datastore. Enter exactly the same in Proxmox VE: it looks for the
 # name in the list of the server, and refuses the storage if it is not there.
