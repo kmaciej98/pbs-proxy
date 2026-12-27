@@ -1,7 +1,6 @@
 services:
   pbs-proxy:
-    build: .
-    image: pbs-proxy
+    image: ghcr.io/kmaciej98/pbs-proxy:latest
     ports:
       - "8007:8007"
     volumes:

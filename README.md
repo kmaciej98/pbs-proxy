@@ -1,32 +1,56 @@
-# pbs-proxy
+<p align="center">
+  <img src="assets/icon.svg" width="128" height="128" alt="pbs-proxy icon">
+</p>
 
-A small service that speaks the Proxmox Backup Server protocol and stores the
-backups on any SFTP server.
+<h1 align="center">pbs-proxy</h1>
 
-> **Unofficial project.** Not affiliated with, endorsed by or supported by
-> Proxmox Server Solutions GmbH.
+<p align="center">
+  <b>Backups of Proxmox VE on any SFTP server, without a Proxmox Backup Server.</b>
+</p>
 
-> **Status: early development.** It has all the features described here, but little
-> practical experience. Do not rely on it alone, and keep your regular backups.
+<p align="center">
+  <img alt="Proxmox VE 9" src="https://img.shields.io/badge/for%20Proxmox%20VE-9-4338ca">
+  <img alt="Docker, linux/amd64" src="https://img.shields.io/badge/Docker-linux%2Famd64-0d9488">
+  <img alt="Licence: Apache-2.0" src="https://img.shields.io/badge/licence-Apache--2.0-4c6ef5">
+</p>
 
-## Goals
+<p align="center">
+  Made with 🤖 Claude and ☕ coffee
+</p>
 
-- Works as a regular `pbs` storage in Proxmox VE, without a real Proxmox Backup
-  Server and without mounting anything on the host.
+---
+
+A small service that speaks the protocol of Proxmox Backup Server and stores the
+backups on an SFTP server. It is an unofficial project, see [Licence](#licence).
+
+- Works as a regular *Proxmox Backup Server* storage in Proxmox VE. Nothing is
+  mounted on the host.
+- Incremental backups of VMs and containers, restoring of single files, retention,
+  notes and protection
 - An unreachable SFTP server fails the backup; it never hangs Proxmox VE.
 - Backups are encrypted by Proxmox VE before they reach the proxy.
-- Chunks are streamed to the SFTP server and never stored locally.
+- The data goes straight to the SFTP server and is never stored locally.
+- The data on the SFTP server and your key are all that is needed to restore, with
+  this proxy or with a real Proxmox Backup Server.
 
-## Setup
+> **No warranty.** The program is provided as is. The author accepts no liability for
+> any malfunction of it or for lost data. You use it at your own risk.
 
-Requires Docker with the Compose plugin and an SFTP account that accepts an SSH
-key.
+## Requirements
 
-1. Create the configuration and the secrets. The container runs as user 65532,
+- Proxmox VE 9
+- A machine with Docker and the Compose plugin (`linux/amd64`, 256 MB of memory)
+- An SFTP account that accepts an SSH key
+
+## Install
+
+1. Get the two files, and create the secrets. The container runs as user 65532,
    which must be able to read them.
 
    ```bash
-   cp config.example.yaml config.yaml
+   mkdir pbs-proxy && cd pbs-proxy
+   curl -fLO https://raw.githubusercontent.com/kmaciej98/pbs-proxy/main/compose.yaml
+   curl -fL -o config.yaml https://raw.githubusercontent.com/kmaciej98/pbs-proxy/main/config.example.yaml
    mkdir secrets
    ssh-keygen -t ed25519 -N "" -C pbs-proxy -f secrets/ssh_key
    openssl rand -hex 24 > secrets/login_password
@@ -40,9 +64,9 @@ key.
 3. Start the proxy and print the fingerprint of its certificate.
 
    ```bash
-   docker compose up -d --build
-   docker compose exec pbs-proxy pbs-proxy fingerprint
+   docker compose up -d
    docker compose logs
+   docker compose exec pbs-proxy pbs-proxy fingerprint
    ```
 
 4. In Proxmox VE, add a storage of the type *Proxmox Backup Server*. The server is
@@ -50,19 +74,25 @@ key.
    user, password, datastore and fingerprint from above. Create an encryption
    key in the same dialog and **keep a copy of it somewhere else**.
 
-5. Keep a copy of `config.yaml`, `.env` and `secrets` somewhere else, too. With
-   them and the encryption key everything can be set up again, see
-   [After losing the server](#after-losing-the-server).
+5. Keep a copy of `config.yaml`, `secrets` and, if you have made one, `.env`
+   somewhere else, too. With them and the encryption key everything can be set up
+   again, see [After losing the server](#after-losing-the-server).
 
 Turn on *fleecing* in the backup job. Without it, writes of the running VM have
 to wait for the SFTP server.
 
-### Encryption
+### Updating
 
-Proxmox VE encrypts the backups; the proxy never sees the key and refuses
-unencrypted backups by default. What stays readable on the SFTP server are VM
-numbers, dates, sizes, file names and notes. **Without the key, nothing can be
-restored.**
+```bash
+docker compose pull
+docker compose up -d
+```
+
+Do this while no backup is running. The image `latest` is the newest release; to
+stay with one version, write its number instead in `compose.yaml`. The versions are
+on the [releases](https://github.com/kmaciej98/pbs-proxy/releases) page.
+
+## Use
 
 ### Incremental backups
 
@@ -147,7 +177,7 @@ Everything that matters is on the SFTP server. To continue on a new machine:
    lock of the old installation, **which must never run again** with its old data.
 
    ```bash
-   docker compose up -d --build --wait
+   docker compose up -d --wait
    docker compose exec pbs-proxy pbs-proxy reindex --take-over
    docker compose exec pbs-proxy pbs-proxy check
    docker compose exec pbs-proxy pbs-proxy fingerprint
@@ -183,17 +213,72 @@ Disk images up to 8 TiB, containers up to about 6 TiB. The memory limit in
 `memswap_limit` to 512m for larger ones. The proxy trusts that the
 SFTP server keeps what it has confirmed. Only `check` finds out if it does not.
 
-## Development
+## Privacy and security
 
-Requires Docker with the Compose plugin:
+- Proxmox VE encrypts the backups; the proxy never sees the key and refuses
+  unencrypted backups by default. **Without the key, nothing can be restored.**
+- What stays readable on the SFTP server are VM numbers, dates, sizes, file names
+  and notes.
+- Whoever can write to the SFTP account can delete or damage the backups. The same
+  goes for the password of the proxy. Use an account of its own for the backups, and
+  snapshots of the SFTP server if there are any.
+- Proxmox VE recognizes the proxy by the fingerprint of its certificate, and the
+  proxy recognizes the SFTP server by its host key.
+- Do not open port 8007 to the internet.
+- The container runs without root rights and with a read-only file system.
+- The program collects nothing and talks to nobody but Proxmox VE and the SFTP server.
+- The published image is built by GitHub Actions. This shows from which commit:
+  `gh attestation verify oci://ghcr.io/kmaciej98/pbs-proxy:latest --repo kmaciej98/pbs-proxy`
+
+Please report problems as described in [SECURITY.md](SECURITY.md).
+
+## Build
 
 ```bash
-scripts/test.sh
+docker build -t ghcr.io/kmaciej98/pbs-proxy:latest .
 ```
 
-It runs the unit tests, integration tests against two different SFTP servers
+The result is a development build with the version 0.0.0, under the name that
+`compose.yaml` uses. `--build-arg VERSION=1.2.3` builds a numbered version.
+
+All tests run in Docker as well:
+
+```bash
+sudo scripts/test.sh
+```
+
+This runs the unit tests, integration tests against two different SFTP servers
 with simulated outages, and backups and restores with the official
 `proxmox-backup-client`, `proxmox-file-restore` and QEMU of Proxmox VE. A real
 Proxmox Backup Server then gets a copy of the stored data and has to verify and
 restore it. The test images take about 3 GB. The small VM for restoring files from
 disks needs KVM and is not tested.
+
+### Releases and versions
+
+The version is never written into the code: the files in the repository say 0.0.0,
+and the build sets the real one.
+
+1. On GitHub, create a release with a new tag `X.Y.Z` (for example `1.0.0`, without a
+   `v`) and publish it.
+2. The *Release* workflow builds and tests that version and pushes the image to
+   `ghcr.io/kmaciej98/pbs-proxy`, as `X.Y.Z` and as `latest`. The `compose.yaml` above
+   always uses the newest release.
+
+Every push to `main` and every pull request runs the *CI* workflow.
+
+## Licence
+
+Copyright 2026 kmaciej98
+
+Licensed under the [Apache License 2.0](LICENSE). If you pass the program on, changed
+or not, keep the [NOTICE](NOTICE) file with the name of the author. The licences of
+the libraries in it are in the image:
+
+```bash
+docker compose cp pbs-proxy:/usr/share/doc/pbs-proxy/THIRD-PARTY-LICENSES.txt .
+```
+
+This is an unofficial project. It is not affiliated with, endorsed or supported by
+Proxmox Server Solutions GmbH. Proxmox is a registered trademark of Proxmox Server
+Solutions GmbH.
