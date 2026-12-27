@@ -466,7 +466,7 @@ impl App {
 }
 
 fn not_supported(method: &Method, what: &str) -> ApiError {
-    ApiError::not_found(format!("{method} {what} is not supported by pbs-proxy yet"))
+    ApiError::not_found(format!("{method} {what} is not supported by pbs-proxy"))
 }
 
 /// A list item as Proxmox Backup Server formats it.

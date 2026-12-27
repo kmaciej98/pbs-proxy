@@ -401,6 +401,9 @@ restore_container "$(snapshots 211)" root.pxar
 echo "-- 2: QEMU sends only what the VM has written"
 run_in qemu backup.py 130 || fail "QEMU"
 
+echo "-- single files"
+run_in qemu files.sh || fail "single files"
+
 echo "-- 5: the proxy is killed during a backup"
 checksum=$(client sha256sum "$image" | cut -d' ' -f1)
 client sh -c "head -c 200M /dev/urandom | dd of=$image conv=notrunc status=none"

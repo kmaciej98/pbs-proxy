@@ -7,6 +7,6 @@ RUN chmod 644 /usr/share/keyrings/proxmox.gpg \
         > /etc/apt/sources.list.d/proxmox.list \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
-        proxmox-backup-client pve-qemu-kvm python3-minimal \
+        jq proxmox-backup-client proxmox-backup-file-restore pve-qemu-kvm python3 zstd \
     && rm -rf /var/lib/apt/lists/*
-COPY backup.py /usr/local/bin/backup.py
+COPY backup.py files.sh /usr/local/bin/

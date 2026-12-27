@@ -11,8 +11,8 @@ use std::future::Future;
 use std::net::Shutdown;
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -248,7 +248,10 @@ impl Client {
             statvfs: has(extensions::STATVFS),
         };
         if !features.fsync {
-            warn!("the SFTP server cannot confirm that data reached its disk (no fsync)");
+            static ONCE: Once = Once::new();
+            ONCE.call_once(|| {
+                warn!("the SFTP server cannot confirm that data reached its disk (no fsync)");
+            });
         }
 
         Ok(Self {

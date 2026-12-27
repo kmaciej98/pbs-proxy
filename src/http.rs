@@ -21,6 +21,9 @@ const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Notes are the longest.
 const MAX_PARAMS: usize = 256 * 1024;
+/// Limit for all parameters together. Anyone can send some, so nobody may keep
+/// a connection busy by sending them bit by bit.
+const PARAMS_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub type Params = HashMap<String, String>;
 
@@ -130,7 +133,10 @@ pub async fn read_params(mut req: Request<Incoming>) -> Result<Params> {
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("application/json"));
-    let body = read_body(req.body_mut(), 0, MAX_PARAMS).await?;
+    let body = read_body(req.body_mut(), 0, MAX_PARAMS);
+    let body = tokio::time::timeout(PARAMS_TIMEOUT, body)
+        .await
+        .context("the client is too slow")??;
     if is_json && !body.is_empty() {
         let body: Map<String, Value> = serde_json::from_slice(&body).context("invalid JSON")?;
         for (name, value) in body {

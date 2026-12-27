@@ -27,6 +27,8 @@ pub type Reply = Response<Either<Full<Bytes>, Channel<Bytes>>>;
 /// Limits what clients can use up before they log in. Backup and restore sessions
 /// do not count.
 const MAX_CONNECTIONS: usize = 256;
+/// Per connection, and the longest possible request header.
+const MAX_BUFFER: usize = 16 * 1024;
 
 /// Accepts connections until the returned future is dropped.
 pub async fn serve<S>(listener: TcpListener, tls: TlsAcceptor, service: S)
@@ -65,6 +67,7 @@ where
             };
             let result = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
+                .max_buf_size(MAX_BUFFER)
                 .serve_connection(TokioIo::new(stream), service)
                 .with_upgrades()
                 .await;

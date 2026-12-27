@@ -6,10 +6,8 @@ backups on any SFTP server.
 > **Unofficial project.** Not affiliated with, endorsed by or supported by
 > Proxmox Server Solutions GmbH.
 
-> **Status: early development.** Full and incremental backups and restores of VMs
-> and containers work in tests, as do notes, protection, retention and freeing
-> space. Restoring single files does not work yet. Do not rely on it, and keep
-> your regular backups.
+> **Status: early development.** It has all the features described here, but little
+> practical experience. Do not rely on it alone, and keep your regular backups.
 
 ## Goals
 
@@ -32,10 +30,11 @@ key.
    mkdir secrets
    ssh-keygen -t ed25519 -N "" -C pbs-proxy -f secrets/ssh_key
    openssl rand -hex 24 > secrets/login_password
-   chown -R 65532:65532 secrets && chmod 700 secrets
+   cat secrets/ssh_key.pub secrets/login_password
+   sudo chown -R 65532:65532 secrets && sudo chmod 700 secrets
    ```
 
-2. Add `secrets/ssh_key.pub` to the SFTP account and fill in `config.yaml`.
+2. Add the public key to the SFTP account and fill in `config.yaml`.
    The host key is mandatory; compare it with what your provider publishes.
 
 3. Start the proxy and print the fingerprint of its certificate.
@@ -46,7 +45,8 @@ key.
    docker compose logs
    ```
 
-4. In Proxmox VE, add a storage of the type *Proxmox Backup Server* with the
+4. In Proxmox VE, add a storage of the type *Proxmox Backup Server*. The server is
+   the address of the Docker host, which must be reachable on port 8007. Enter the
    user, password, datastore and fingerprint from above. Create an encryption
    key in the same dialog and **keep a copy of it somewhere else**.
 
@@ -71,6 +71,13 @@ While a VM keeps running, Proxmox VE even knows what was written since the last
 backup and reads nothing else. After a restart of the VM, a failed backup or the
 deletion of the last one, it reads the whole disk once, but still sends only the
 changes. Each backup is complete: deleting older ones does not affect it.
+
+### Restoring single files
+
+*File Restore* in Proxmox VE works for containers and for disks of VMs. For a disk,
+Proxmox VE starts a small VM that reads only what is needed, so the first list
+takes a while. That VM stays for ten minutes after the last access. Until then the
+backup cannot be deleted, and retention keeps it.
 
 ### Deleting and retention
 
@@ -171,7 +178,9 @@ one on the server, or change the owner of the backup groups there.
 
 ### Limits
 
-Disk images up to 8 TiB, containers up to about 6 TiB. The proxy trusts that the
+Disk images up to 8 TiB, containers up to about 6 TiB. The memory limit in
+`compose.yaml` is meant for machines of up to about 3 TiB; raise `mem_limit` and
+`memswap_limit` to 512m for larger ones. The proxy trusts that the
 SFTP server keeps what it has confirmed. Only `check` finds out if it does not.
 
 ## Development
@@ -183,6 +192,8 @@ scripts/test.sh
 ```
 
 It runs the unit tests, integration tests against two different SFTP servers
-with simulated outages, and backups with the official `proxmox-backup-client` and
-with QEMU of Proxmox VE. A real Proxmox Backup Server then gets a copy of the
-stored data and has to verify and restore it. The test images take about 3 GB.
+with simulated outages, and backups and restores with the official
+`proxmox-backup-client`, `proxmox-file-restore` and QEMU of Proxmox VE. A real
+Proxmox Backup Server then gets a copy of the stored data and has to verify and
+restore it. The test images take about 3 GB. The small VM for restoring files from
+disks needs KVM and is not tested.

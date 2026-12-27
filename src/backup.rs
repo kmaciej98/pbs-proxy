@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use aws_lc_rs::rand;
 use hyper::body::Incoming;
 use hyper::{Method, Request, StatusCode};
 use serde::Deserialize;
@@ -31,7 +30,7 @@ use crate::http::{
     reply_binary, reply_data,
 };
 use crate::index::Entry;
-use crate::repo::{InUse, Upload};
+use crate::repo::{InUse, Upload, random_uuid};
 use crate::server::Reply;
 use crate::sftp;
 use crate::snapshot::{Snapshot, check_file_name};
@@ -745,12 +744,6 @@ impl ImageWriter {
         let (index, checksum) = self.index.finish(size, random_uuid()?, now());
         Ok((index, checksum, size))
     }
-}
-
-fn random_uuid() -> Result<[u8; 16]> {
-    let mut uuid = [0; 16];
-    rand::fill(&mut uuid).context("no random numbers")?;
-    Ok(uuid)
 }
 
 /// Session of `proxmox-backup-client benchmark`, which measures the network and

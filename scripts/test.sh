@@ -56,7 +56,7 @@ docker volume create pbs-proxy-target >/dev/null
 docker volume create pbs-proxy-cargo >/dev/null
 
 echo "== build"
-$compose run --rm rust cargo build --locked --tests --examples
+$compose run --rm rust cargo build --locked --tests
 $compose build proxy-openssh
 
 echo "== start test servers"

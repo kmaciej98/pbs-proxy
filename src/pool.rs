@@ -8,8 +8,9 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::sftp::{Client, Config, Result};
 
-/// Unused connections are closed after this time.
-const MAX_IDLE: Duration = Duration::from_secs(60);
+/// Unused connections are closed after this time. Longer than the pause between
+/// regular checks, which can then use the same one.
+const MAX_IDLE: Duration = Duration::from_secs(120);
 
 pub struct Pool {
     config: Config,

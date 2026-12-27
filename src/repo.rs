@@ -565,7 +565,7 @@ impl Repo {
         let entry = entry.with_context(|| format!("no such backup {snapshot}"))?;
         ensure!(
             !matches!(change, Change::Delete) || !self.is_in_use(snapshot),
-            "{snapshot} is in use by a running backup or restore"
+            "{snapshot} is in use by a running backup, restore or file browser"
         );
         let state = match change {
             Change::Delete => State::Deleting,
@@ -874,7 +874,11 @@ async fn remove_files(client: &Client, dir: &str, mut names: Vec<String>) -> sft
 }
 
 fn random_id() -> Result<String> {
-    let mut id = [0; 16];
-    rand::fill(&mut id).context("no random numbers")?;
-    Ok(hex::encode(id))
+    Ok(hex::encode(random_uuid()?))
+}
+
+pub fn random_uuid() -> Result<[u8; 16]> {
+    let mut uuid = [0; 16];
+    rand::fill(&mut uuid).context("no random numbers")?;
+    Ok(uuid)
 }
