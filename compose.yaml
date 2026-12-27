@@ -7,8 +7,8 @@ services:
       # Index, TLS certificate and ticket secret. Losing it means a new
       # fingerprint, and the index has to be rebuilt with `reindex`.
       - data:/data
+      # Both must be readable by user 65532.
       - ./config.yaml:/etc/pbs-proxy/config.yaml:ro
-      # Must be readable by user 65532.
       - ./secrets:/run/secrets:ro
     environment:
       # Decides when a day begins for the retention rules.

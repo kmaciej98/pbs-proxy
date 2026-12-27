@@ -97,7 +97,11 @@ async fn run(args: Args) -> Result<()> {
 
 /// Lets the running server do something and shows what it says.
 async fn run_job(config: &Config, path: &str) -> Result<()> {
-    let auth = Auth::new(&config.login.user, &config.password()?, &config.data_dir)?;
+    let auth = Auth::new(
+        &config.login.user,
+        config.login.password.as_str(),
+        &config.data_dir,
+    )?;
     let report = |message: &Message| match message {
         Message::Progress(text) => eprintln!("... {text}"),
         Message::Info(text) => println!("{text}"),
@@ -129,7 +133,11 @@ async fn serve(config: Config) -> Result<()> {
         .init();
 
     let identity = load_identity(&config)?;
-    let auth = Auth::new(&config.login.user, &config.password()?, &config.data_dir)?;
+    let auth = Auth::new(
+        &config.login.user,
+        config.login.password.as_str(),
+        &config.data_dir,
+    )?;
     let app = App::new(&config, auth)?;
     let listener = TcpListener::bind(config.listen)
         .await

@@ -52,7 +52,7 @@ impl Proxy {
             ("DATA_DIR", data.path().display().to_string()),
             ("REQUIRE_ENCRYPTION", "false".into()),
             ("LOGIN__USER", "backup@pbs!test".into()),
-            ("LOGIN__PASSWORD_FILE", String::new()),
+            ("LOGIN__PASSWORD", "secret".into()),
             ("SFTP__HOST", "toxiproxy".into()),
             ("SFTP__PORT", link.port.to_string()),
             ("SFTP__USER", "proxytest".into()),
@@ -62,7 +62,11 @@ impl Proxy {
         ];
         let env = env.map(|(name, value)| (format!("PBS_PROXY_{name}"), value));
         let config = Config::load("/nonexistent".as_ref(), env.into_iter())?;
-        let auth = Auth::new(&config.login.user, "secret", data.path())?;
+        let auth = Auth::new(
+            &config.login.user,
+            config.login.password.as_str(),
+            data.path(),
+        )?;
         let app = App::new(&config, auth)?;
         let identity = Identity::load_or_create(data.path())?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;

@@ -2,6 +2,7 @@
 
 //! Configuration from a YAML file, overridden by environment variables.
 
+use std::fmt;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use russh::keys::PublicKey;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value};
 
 use crate::format::MAX_ENCODED_SIZE;
@@ -37,8 +38,8 @@ pub struct Config {
     /// Memory for chunks on their way to the SFTP server, shared by all backups.
     #[serde(default = "default_chunk_memory")]
     pub chunk_memory_mib: u32,
-    /// Capacity to report instead of what the SFTP server says.
-    pub capacity_bytes: Option<u64>,
+    /// Capacity in GB to report instead of what the SFTP server says.
+    pub capacity: Option<u32>,
     pub login: Login,
     pub sftp: Sftp,
 }
@@ -48,7 +49,33 @@ pub struct Config {
 pub struct Login {
     /// `user@realm`, or `user@realm!token` for an API token.
     pub user: String,
-    pub password_file: PathBuf,
+    pub password: Password,
+}
+
+/// Never shown, not even in errors and debug output.
+#[derive(Clone)]
+pub struct Password(String);
+
+impl Password {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Password {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("(hidden)")
+    }
+}
+
+impl<'de> Deserialize<'de> for Password {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Value::deserialize(deserializer)? {
+            Value::String(text) => Ok(Self(text)),
+            // Without quotes, 0123 would silently become another password.
+            _ => Err(de::Error::custom("login.password must be in quotes")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -118,7 +145,7 @@ impl Config {
     pub fn load(path: &Path, env: impl Iterator<Item = (String, String)>) -> Result<Self> {
         let mut settings = match fs::read_to_string(path) {
             // A file with nothing but comments counts as empty.
-            Ok(text) => serde_saphyr::from_str::<Option<Map<_, _>>>(&text)
+            Ok(text) => parse::<Option<Map<_, _>>>(&text)
                 .with_context(|| format!("parsing {path:?}"))?
                 .unwrap_or_default(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Map::new(),
@@ -148,9 +175,14 @@ impl Config {
             "login.user must look like user@pbs or user@pbs!token"
         );
         ensure!(
+            !self.login.password.as_str().is_empty(),
+            "login.password is not set"
+        );
+        ensure!(
             u64::from(self.chunk_memory_mib) * 1024 * 1024 > MAX_ENCODED_SIZE as u64,
             "chunk_memory_mib must be at least 17"
         );
+        ensure!(self.capacity != Some(0), "capacity must not be zero");
         ensure!(
             (1..=64).contains(&self.sftp.connections),
             "sftp.connections must be between 1 and 64"
@@ -168,13 +200,8 @@ impl Config {
         Ok(())
     }
 
-    /// Reads the password; the file usually ends with a line break.
-    pub fn password(&self) -> Result<String> {
-        let path = &self.login.password_file;
-        let text = fs::read_to_string(path).with_context(|| format!("reading {path:?}"))?;
-        let password = text.trim_end_matches(['\r', '\n']);
-        ensure!(!password.is_empty(), "{path:?} is empty");
-        Ok(password.to_string())
+    pub fn capacity_bytes(&self) -> Option<u64> {
+        self.capacity.map(|gb| u64::from(gb) * 1_000_000_000)
     }
 }
 
@@ -207,10 +234,18 @@ impl Sftp {
     }
 }
 
+/// Parses YAML. Errors name the line but do not quote it, because it may contain
+/// the password.
+fn parse<T: de::DeserializeOwned>(text: &str) -> Result<T, serde_saphyr::Error> {
+    let options = serde_saphyr::options! { with_snippet: false };
+    serde_saphyr::from_str_with_options(text, options)
+}
+
 /// Sets `SECTION__KEY`. Numbers and so on are written as in the file, anything
-/// that is not valid there is taken as text.
+/// that is not valid there is taken as text. The password is always text.
 fn set(settings: &mut Map<String, Value>, key: &str, value: &str) -> Result<()> {
     let key = key.to_ascii_lowercase();
+    let is_password = key == "login__password";
     let (section, name) = match key.split_once("__") {
         Some((section, name)) => {
             let section = settings
@@ -220,7 +255,8 @@ fn set(settings: &mut Map<String, Value>, key: &str, value: &str) -> Result<()> 
         }
         None => (settings, key.as_str()),
     };
-    let value = match serde_saphyr::from_str(value) {
+    let value = match parse(value) {
+        _ if is_password => Value::String(value.to_string()),
         Ok(Value::Null | Value::Object(_)) | Err(_) => Value::String(value.to_string()),
         Ok(value) => value,
     };
@@ -234,7 +270,7 @@ mod tests {
 
     const ENV: [(&str, &str); 7] = [
         ("PBS_PROXY_LOGIN__USER", "backup@pbs"),
-        ("PBS_PROXY_LOGIN__PASSWORD_FILE", "/run/secrets/password"),
+        ("PBS_PROXY_LOGIN__PASSWORD", "0123 #x: '"),
         ("PBS_PROXY_SFTP__HOST", "192.0.2.1"),
         ("PBS_PROXY_SFTP__PORT", "2222"),
         ("PBS_PROXY_SFTP__USER", "backup"),
@@ -261,6 +297,7 @@ mod tests {
         assert_eq!(config.sftp.host, "192.0.2.1");
         assert_eq!(config.sftp.port, 2222);
         assert_eq!(config.sftp.connections, 4);
+        assert_eq!(config.login.password.as_str(), "0123 #x: '");
         assert!(!config.require_encryption);
         assert!(load(&[]).unwrap().require_encryption);
     }
@@ -271,12 +308,44 @@ mod tests {
             ("PBS_PROXY_REQUIRE_ENCRYPTON", "false"),
             ("PBS_PROXY_DATASTORE", "../x"),
             ("PBS_PROXY_LOGIN__USER", "backup"),
+            ("PBS_PROXY_LOGIN__PASSWORD", ""),
             ("PBS_PROXY_SFTP__CONNECTIONS", "0"),
             ("PBS_PROXY_SFTP__PATH", "a/../b"),
             ("PBS_PROXY_SFTP__PATH", "/"),
             ("PBS_PROXY_CHUNK_MEMORY_MIB", "16"),
+            ("PBS_PROXY_CAPACITY", "0"),
+            ("PBS_PROXY_CAPACITY", "1 TB"),
         ] {
             assert!(load(&[(name, value)]).is_err(), "{name}={value}");
+        }
+    }
+
+    #[test]
+    fn never_shows_the_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let load = |text: &str| {
+            fs::write(&path, text).unwrap();
+            let env = ENV.iter().filter(|(name, _)| !name.contains("PASSWORD"));
+            Config::load(
+                &path,
+                env.map(|(name, value)| (name.to_string(), value.to_string())),
+            )
+        };
+        let config = load("login:\n  password: 'it''s 1234567'\n").unwrap();
+        assert_eq!(config.login.password.as_str(), "it's 1234567");
+        assert!(!format!("{config:?}").contains("1234567"));
+        for text in [
+            "login:\n  password: 1234567\n",
+            "login:\n  password: [1234567]\n",
+            "login:\n  password: '1234567\n",
+            "login:\n  password: \"\\1234567\"\n",
+            "login:\n  password: 'a'1234567'\n",
+            "login:\n  password: @1234567\n",
+            "login:\n  password: 1234567: x\n",
+        ] {
+            let error = format!("{:?}", load(text).unwrap_err());
+            assert!(!error.contains("1234567"), "{error}");
         }
     }
 
@@ -292,16 +361,21 @@ mod tests {
                 .map(|(name, value)| (name.to_string(), value.to_string()));
             Config::load(&path, env)
         };
+        // The password has to be chosen.
+        let error = load(example, &[]).unwrap_err().to_string();
+        assert!(error.contains("login.password is not set"), "{error}");
+        let example = &example.replace("password: ''", "password: 'secret'");
         let config = load(example, &[]).unwrap();
+        assert_eq!(config.login.password.as_str(), "secret");
         assert_eq!(config.login.user, "backup@pbs");
         assert_eq!(config.sftp.host, "sftp.example.com");
         assert!(matches!(&config.sftp.host_key, OneOrMany::One(key) if key.starts_with("ssh-")));
-        assert_eq!(config.capacity_bytes, None);
+        assert_eq!(config.capacity_bytes(), None);
 
         // The settings that are commented out are valid, too.
-        let mut all = example.to_string();
+        let mut all = example.clone();
         for name in [
-            "capacity_bytes",
+            "capacity",
             "connections",
             "connect_timeout_secs",
             "request_timeout_secs",
@@ -311,7 +385,7 @@ mod tests {
             all = all.replace(&comment, &comment[2..]);
         }
         let config = load(&all, &[("PBS_PROXY_SFTP__PORT", "23")]).unwrap();
-        assert_eq!(config.capacity_bytes, Some(1_000_000_000_000));
+        assert_eq!(config.capacity_bytes(), Some(1_000_000_000_000));
         assert_eq!(config.sftp.request_timeout_secs, 30);
         assert_eq!(config.sftp.port, 23);
 

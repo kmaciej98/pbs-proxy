@@ -1,26 +1,35 @@
 # Copy to config.yaml. Every setting can also be given as an environment
 # variable: PBS_PROXY_DATASTORE, PBS_PROXY_SFTP__HOST and so on.
-# There, text that looks like a number needs extra quotes: '"1000"'.
+# There, text that looks like a number needs extra quotes: '"1000"'. Only the
+# password is always taken as it is.
 
-# Name of the datastore to enter in Proxmox VE.
+# Name of the datastore. Enter exactly the same in Proxmox VE: it looks for the
+# name in the list of the server, and refuses the storage if it is not there.
 datastore: backup
 
 # Refuse backups that Proxmox VE did not encrypt.
 require_encryption: true
 
-# Total size to show in Proxmox VE, if the SFTP server does not report it or
-# if you have a quota.
-# capacity_bytes: 1000000000000
+# Total size in GB to show in Proxmox VE, if the SFTP server does not report it
+# or if you have a quota. 1000 is 1 TB.
+# capacity: 1000
 
 login:
   # A user name, or an API token such as "backup@pbs!pve".
   user: backup@pbs
-  password_file: /run/secrets/login_password
+  # Choose a long one and enter the same in Proxmox VE. Keep the quotes; a ' in
+  # the password is written twice.
+  password: ''
 
 sftp:
   host: sftp.example.com
   port: 22
   user: backup
+  # Private SSH key without a passphrase. This is the file `secrets/ssh_key` next
+  # to compose.yaml, as the container sees it. To create it:
+  #   mkdir -p secrets
+  #   ssh-keygen -t ed25519 -N "" -C pbs-proxy -f secrets/ssh_key
+  # Then add the content of `secrets/ssh_key.pub` to the SFTP account.
   key_file: /run/secrets/ssh_key
   # From `ssh-keyscan -p 22 sftp.example.com`, without the host name. Compare
   # the fingerprint with the one published by your provider. May be a list.

@@ -44,8 +44,7 @@ backups on an SFTP server. It is an unofficial project, see [Licence](#licence).
 
 ## Install
 
-1. Get the two files, and create the secrets. The container runs as user 65532,
-   which must be able to read them.
+1. Get the two files and create an SSH key.
 
    ```bash
    mkdir pbs-proxy && cd pbs-proxy
@@ -53,13 +52,20 @@ backups on an SFTP server. It is an unofficial project, see [Licence](#licence).
    curl -fL -o config.yaml https://raw.githubusercontent.com/kmaciej98/pbs-proxy/main/config.example.yaml
    mkdir secrets
    ssh-keygen -t ed25519 -N "" -C pbs-proxy -f secrets/ssh_key
-   openssl rand -hex 24 > secrets/login_password
-   cat secrets/ssh_key.pub secrets/login_password
-   sudo chown -R 65532:65532 secrets && sudo chmod 700 secrets
+   cat secrets/ssh_key.pub
    ```
 
-2. Add the public key to the SFTP account and fill in `config.yaml`.
-   The host key is mandatory; compare it with what your provider publishes.
+2. Add the public key to the SFTP account and fill in `config.yaml`. Choose a long
+   password; Proxmox VE uses it to log in to the proxy. The host key is mandatory;
+   compare it with what your provider publishes.
+
+   Then protect both. The container runs as user 65532, which must be able to read
+   them. Later changes to `config.yaml` need `sudo`.
+
+   ```bash
+   sudo chown -R 65532:65532 config.yaml secrets
+   sudo chmod 600 config.yaml && sudo chmod 700 secrets
+   ```
 
 3. Start the proxy and print the fingerprint of its certificate.
 
@@ -80,6 +86,17 @@ backups on an SFTP server. It is an unofficial project, see [Licence](#licence).
 
 Turn on *fleecing* in the backup job. Without it, writes of the running VM have
 to wait for the SFTP server.
+
+### Changing the password
+
+Change `login.password` in `config.yaml` and restart the proxy while no backup is
+running. This also ends all logins with the old password.
+
+```bash
+docker compose restart
+```
+
+Then enter the new password in Proxmox VE, in the settings of the storage.
 
 ### Updating
 

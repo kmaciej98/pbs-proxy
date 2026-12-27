@@ -28,6 +28,8 @@ pub struct Auth {
     user: String,
     password: String,
     key: hmac::Key,
+    /// Depends on the password, so that changing it ends all logins.
+    ticket_key: hmac::Key,
 }
 
 pub struct Ticket {
@@ -50,11 +52,18 @@ impl Auth {
             secret.len() == 32,
             "{path:?} is damaged, delete it to get a new one"
         );
-        Ok(Self {
+        Ok(Self::with_secret(user, password, &secret))
+    }
+
+    fn with_secret(user: &str, password: &str, secret: &[u8]) -> Self {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+        let ticket_secret = hmac::sign(&key, format!("TICKET:{password}").as_bytes());
+        Self {
             user: user.to_string(),
             password: password.to_string(),
-            key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
-        })
+            ticket_key: hmac::Key::new(hmac::HMAC_SHA256, ticket_secret.as_ref()),
+            key,
+        }
     }
 
     pub fn user(&self) -> &str {
@@ -70,8 +79,8 @@ impl Auth {
             let time = format!("{:08X}", now());
             let ticket = self.ticket_text(&time);
             Ticket {
-                ticket: format!("{ticket}::{}", self.sign(&ticket)),
-                csrf_token: format!("{time}:{}", self.sign(&self.csrf_text(&time))),
+                ticket: format!("{ticket}::{}", sign(&self.ticket_key, &ticket)),
+                csrf_token: format!("{time}:{}", sign(&self.ticket_key, &self.csrf_text(&time))),
             }
         })
     }
@@ -107,7 +116,7 @@ impl Auth {
     /// enough for commands that work on the whole repository.
     pub fn local_token(&self) -> String {
         let time = format!("{:08X}", now());
-        format!("{time}:{}", self.sign(&format!("LOCAL:{time}")))
+        format!("{time}:{}", sign(&self.key, &format!("LOCAL:{time}")))
     }
 
     pub fn is_local(&self, headers: &HeaderMap) -> bool {
@@ -116,7 +125,7 @@ impl Auth {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.split_once(':'))
             .is_some_and(|(time, signature)| {
-                self.is_signed(&format!("LOCAL:{time}"), signature) && is_fresh(time)
+                is_signed(&self.key, &format!("LOCAL:{time}"), signature) && is_fresh(time)
             })
     }
 
@@ -146,12 +155,14 @@ impl Auth {
         let Some((_, time)) = text.rsplit_once(':') else {
             return false;
         };
-        text == self.ticket_text(time) && self.is_signed(text, signature) && is_fresh(time)
+        text == self.ticket_text(time)
+            && is_signed(&self.ticket_key, text, signature)
+            && is_fresh(time)
     }
 
     fn is_valid_csrf_token(&self, token: &str) -> bool {
         token.split_once(':').is_some_and(|(time, signature)| {
-            self.is_signed(&self.csrf_text(time), signature) && is_fresh(time)
+            is_signed(&self.ticket_key, &self.csrf_text(time), signature) && is_fresh(time)
         })
     }
 
@@ -163,20 +174,19 @@ impl Auth {
         format!("CSRF:{}:{time}", self.user)
     }
 
-    fn sign(&self, text: &str) -> String {
-        hex::encode(hmac::sign(&self.key, text.as_bytes()))
-    }
-
-    fn is_signed(&self, text: &str, signature: &str) -> bool {
-        hex::decode(signature)
-            .is_ok_and(|tag| hmac::verify(&self.key, text.as_bytes(), &tag).is_ok())
-    }
-
     /// Compares secrets without revealing how much of them matches.
     fn same(&self, a: &str, b: &str) -> bool {
         let tag = hmac::sign(&self.key, a.as_bytes());
         hmac::verify(&self.key, b.as_bytes(), tag.as_ref()).is_ok()
     }
+}
+
+fn sign(key: &hmac::Key, text: &str) -> String {
+    hex::encode(hmac::sign(key, text.as_bytes()))
+}
+
+fn is_signed(key: &hmac::Key, text: &str, signature: &str) -> bool {
+    hex::decode(signature).is_ok_and(|tag| hmac::verify(key, text.as_bytes(), &tag).is_ok())
 }
 
 fn is_fresh(time: &str) -> bool {
@@ -194,11 +204,7 @@ mod tests {
     use super::*;
 
     fn auth(user: &str) -> Auth {
-        Auth {
-            user: user.into(),
-            password: "pass word%41".into(),
-            key: hmac::Key::new(hmac::HMAC_SHA256, &[7; 32]),
-        }
+        Auth::with_secret(user, "pass word%41", &[7; 32])
     }
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
@@ -236,6 +242,12 @@ mod tests {
             assert!(!auth.is_local(&headers(&[(LOCAL_HEADER, wrong)])));
         }
         assert!(!auth.is_local(&both));
+
+        // A new password ends all logins, but not what runs next to the server.
+        let changed = Auth::with_secret("backup@pbs", "other", &[7; 32]);
+        assert!(changed.login("backup@pbs", &ticket).is_none());
+        assert!(!changed.check(&both, false));
+        assert!(changed.is_local(&headers(&[(LOCAL_HEADER, &auth.local_token())])));
     }
 
     #[test]
@@ -243,7 +255,7 @@ mod tests {
         let auth = auth("backup@pbs");
         for (age, valid) in [(0, true), (7000, true), (7300, false), (-1000, false)] {
             let text = auth.ticket_text(&format!("{:08X}", now() - age));
-            let ticket = format!("{text}::{}", auth.sign(&text));
+            let ticket = format!("{text}::{}", sign(&auth.ticket_key, &text));
             assert_eq!(auth.is_valid_ticket(&ticket), valid, "{age}");
         }
     }

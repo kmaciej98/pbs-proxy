@@ -35,7 +35,7 @@ JSON
     cat > "$env/proxy.yaml" <<YAML
 login:
   user: backup@pbs
-  password_file: /testenv/password
+  password: '$(cat "$env/password")'
 sftp:
   host: toxiproxy
   user: proxytest

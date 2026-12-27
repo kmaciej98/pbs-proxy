@@ -83,7 +83,7 @@ impl App {
             chunk_memory: Semaphore::new(config.chunk_memory_mib as usize * 1024),
             auth,
             datastore: config.datastore.clone(),
-            capacity: config.capacity_bytes,
+            capacity: config.capacity_bytes(),
             busy: Mutex::default(),
         }))
     }
