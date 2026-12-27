@@ -1,4 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Speaks the Proxmox Backup Server protocol and stores backups on SFTP.
+
+/// The one place for the version: a release is built with that of its tag, all
+/// other builds say 0.0.0.
+pub const VERSION: &str = match option_env!("PBS_PROXY_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 pub mod api;
 pub mod auth;

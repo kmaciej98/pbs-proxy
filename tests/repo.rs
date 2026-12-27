@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The repository on real SFTP servers: what survives an interruption, and when
 //! writing is refused. Needs `compose.test.yaml`, see `scripts/test.sh`.
 

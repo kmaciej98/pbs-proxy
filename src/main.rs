@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -16,7 +18,7 @@ use tracing_subscriber::EnvFilter;
 
 /// Speaks the Proxmox Backup Server protocol and stores backups on SFTP.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = pbs_proxy::VERSION)]
 struct Args {
     /// Configuration file; environment variables override it.
     #[arg(
@@ -132,11 +134,7 @@ async fn serve(config: Config) -> Result<()> {
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("listening on {}", config.listen))?;
-    info!(
-        "pbs-proxy {} on {}",
-        env!("CARGO_PKG_VERSION"),
-        config.listen
-    );
+    info!("pbs-proxy {} on {}", pbs_proxy::VERSION, config.listen);
     info!("certificate fingerprint {}", identity.fingerprint());
     let zone = jiff::tz::TimeZone::system();
     match zone.is_unknown() {

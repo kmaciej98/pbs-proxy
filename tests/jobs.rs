@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! `check`, `reindex` and `gc` on real SFTP servers. Above all, `gc` must never
 //! delete anything that is needed. Needs `compose.test.yaml`, see
 //! `scripts/test.sh`.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Self-signed TLS certificate, generated once and then reused.
 //!
 //! Proxmox VE pins the certificate fingerprint, so a new certificate means a

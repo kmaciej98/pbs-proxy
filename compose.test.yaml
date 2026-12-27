@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 # Test environment, see scripts/test.sh. Not for production use.
 name: pbs-proxy-test
 
@@ -45,7 +47,6 @@ services:
   proxy-openssh:
     <<: &proxy
       image: pbs-proxy
-      build: .
       profiles: [client]
       read_only: true
       tmpfs: ["/tmp:size=16m"]

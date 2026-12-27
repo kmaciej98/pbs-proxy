@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Requests that the official client never sends: mistakes, attacks and lost
 //! connections. Needs `compose.test.yaml`, see `scripts/test.sh`.
 

@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+
 # Backups and restores with the official client against the production image.
 # Needs the services from compose.test.yaml; started by scripts/test.sh.
 set -eu

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 # QEMU of Proxmox VE, which has the backup code that VMs use. Takes about 1 GB.
 FROM debian:trixie-slim
 ADD https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg /usr/share/keyrings/proxmox.gpg

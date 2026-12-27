@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Requests and replies in the form used by the Proxmox Backup Server API.
 
 use std::collections::HashMap;

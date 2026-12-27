@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Retention: which backups of a group to keep.
 //!
 //! Proxmox VE leaves this to the server, so the result has to be the same as

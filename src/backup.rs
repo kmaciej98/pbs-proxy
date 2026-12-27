@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Backup session: receives the files and chunks of one backup.
 //!
 //! The backup becomes visible only in `finish`. Until then any error ends it:

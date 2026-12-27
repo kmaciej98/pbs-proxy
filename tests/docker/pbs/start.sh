@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 # Both services, without systemd.
 set -e
 services=/usr/lib/x86_64-linux-gnu/proxmox-backup

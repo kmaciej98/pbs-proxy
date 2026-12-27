@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+
 # Restores single files like the web interface of Proxmox VE does. For disks of
 # VMs that starts a small VM, which needs KVM. Here only its access to the
 # backup is tested, through the same driver of QEMU.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! HTTP/1.1 to HTTP/2 upgrade over TLS, with the client settings used by
 //! `proxmox-backup-client` and QEMU.
 

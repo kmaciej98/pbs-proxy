@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Work on the whole repository, started by hand: `check`, `reindex` and `gc`.
 //!
 //! A job never runs along with a backup or a change to one, and there is only one

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 # OpenSSH that offers nothing but SFTP.
 FROM debian:trixie-slim
 RUN apt-get update \

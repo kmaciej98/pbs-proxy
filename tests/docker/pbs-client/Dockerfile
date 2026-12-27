@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 # The official proxmox-backup-client on plain Debian.
 FROM debian:trixie-slim
 ADD https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg /usr/share/keyrings/proxmox.gpg

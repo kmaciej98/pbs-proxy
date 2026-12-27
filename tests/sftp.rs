@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! SFTP behaviour against real servers, with failures injected by Toxiproxy.
 //!
 //! These tests need the services from `compose.test.yaml`; `scripts/test.sh`

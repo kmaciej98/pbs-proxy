@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Backs up the disks of a VM without a system like Proxmox VE does.
 
 QEMU remembers what was written since the last backup, as long as it runs. Such

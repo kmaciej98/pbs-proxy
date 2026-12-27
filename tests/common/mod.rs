@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! SFTP servers from `compose.test.yaml`, reached through Toxiproxy.
 #![allow(dead_code)] // Each test file uses a part of this.
 

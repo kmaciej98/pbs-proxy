@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Local index in SQLite: which chunks and backups exist on the SFTP server.
 //!
 //! It answers lists and status while the server is away and tells which chunks

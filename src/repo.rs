@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The repository on the SFTP server.
 //!
 //! The layout is that of a Proxmox Backup Server datastore, so the data stays

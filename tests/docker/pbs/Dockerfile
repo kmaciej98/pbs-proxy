@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 # A real Proxmox Backup Server, to prove that it can use the stored data. Takes
 # about 430 MB.
 FROM debian:trixie-slim

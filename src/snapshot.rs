@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Names of backup groups and snapshots.
 
 use std::collections::HashMap;

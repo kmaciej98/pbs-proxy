@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Backup and reader sessions: `101 Switching Protocols`, then HTTP/2 on the
 //! same connection.
 

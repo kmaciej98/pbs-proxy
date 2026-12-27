@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! TLS listener that serves HTTP/1.1 connections with upgrade support.
 
 use std::convert::Infallible;

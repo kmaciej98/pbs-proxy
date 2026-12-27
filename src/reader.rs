@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Restore session: hands out the files of one backup and their chunks.
 
 use std::convert::Infallible;

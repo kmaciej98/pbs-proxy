@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! File formats: chunks, blobs, indexes and the manifest.
 //!
 //! Chunks and blobs share one container: an 8 byte magic number, the CRC32 of

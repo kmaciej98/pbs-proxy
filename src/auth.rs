@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Login with one account: either a user with a password or an API token.
 //!
 //! Users get a signed ticket, sent back as a cookie. Tokens are sent with every

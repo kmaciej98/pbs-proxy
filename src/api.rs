@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The regular API: login, status, lists and changes to finished backups.
 //!
 //! Only starting a backup and changing one talk to the SFTP server, so an
@@ -164,7 +166,7 @@ impl App {
             (&Method::GET, ["version"]) => Ok(reply_data(json!({
                 "version": VERSION,
                 "release": "0",
-                "repoid": concat!("pbs-proxy-", env!("CARGO_PKG_VERSION")),
+                "repoid": format!("pbs-proxy-{}", crate::VERSION),
             }))),
             (&Method::GET, ["admin", "datastore"]) => Ok(reply_data(json!([{
                 "store": self.datastore,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! A few SFTP connections shared by everything that talks to the server.
 
 use std::ops::Deref;

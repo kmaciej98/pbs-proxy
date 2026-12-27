@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Configuration from a YAML file, overridden by environment variables.
 
 use std::fs;

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 # One extra server per key exchange that older servers are limited to.
 set -e
 port=2201

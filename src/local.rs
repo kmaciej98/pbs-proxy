@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Client side of the commands that run next to the server, in the same
 //! container: the Docker health check and jobs.
 

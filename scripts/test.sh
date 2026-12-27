@@ -1,6 +1,8 @@
 #!/bin/sh
-# Runs all tests in Docker. The test servers and their data are removed
-# afterwards; the build cache is kept.
+# SPDX-License-Identifier: Apache-2.0
+
+# Runs all tests in Docker, as root because of the owner of the test key. The
+# test servers and their data are removed afterwards; the build cache is kept.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -57,7 +59,8 @@ docker volume create pbs-proxy-cargo >/dev/null
 
 echo "== build"
 $compose run --rm rust cargo build --locked --tests
-$compose build proxy-openssh
+# A release sets the version and publishes exactly this image.
+docker build -t pbs-proxy --build-arg VERSION="${VERSION:-0.0.0}" .
 
 echo "== start test servers"
 $compose up -d --build sftp-openssh sftp-sftpgo toxiproxy

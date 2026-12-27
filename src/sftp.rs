@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! SFTP client in which no operation can wait forever.
 //!
 //! Dropped packets do not close a TCP connection, so a dead server looks like
