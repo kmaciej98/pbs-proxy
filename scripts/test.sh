@@ -27,6 +27,14 @@ if [ ! -f "$env/toxiproxy.json" ]; then
 {"version": 17, "users": [{
   "username": "proxytest", "status": 1, "home_dir": "/srv/sftpgo/data/proxytest",
   "permissions": {"/": ["*"]}, "public_keys": ["$(cat "$env/client_key.pub")"]
+}, {
+  "username": "password", "status": 1, "home_dir": "/srv/sftpgo/data/password",
+  "permissions": {"/": ["*"]}, "password": "sftp password 100%"
+}, {
+  "username": "both", "status": 1, "home_dir": "/srv/sftpgo/data/both",
+  "permissions": {"/": ["*"]}, "password": "sftp password 100%",
+  "public_keys": ["$(cat "$env/client_key.pub")"],
+  "filters": {"denied_login_methods": ["publickey", "password-over-SSH", "keyboard-interactive"]}
 }]}
 JSON
     # The proxy runs as another user.

@@ -9,8 +9,9 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use common::{KEYS, LIMIT, Link, SERVERS, host_key};
+use pbs_proxy::password::Password;
 use pbs_proxy::sftp::{Client, Config, Error};
 
 const CHUNK: usize = 4 * 1024 * 1024;
@@ -103,9 +104,87 @@ async fn wrong_host_key_or_login_is_refused() -> Result<()> {
         ensure!(matches!(result, Some(Error::NoHostKey)), "{result:?}");
 
         let mut config = link.config()?;
-        config.key_file = format!("{KEYS}/other_key").into();
+        config.key_file = Some(format!("{KEYS}/other_key").into());
         let result = Client::connect(&config).await.err();
-        ensure!(matches!(result, Some(Error::Login)), "{result:?}");
+        ensure!(matches!(result, Some(Error::Login { .. })), "{result:?}");
+    }
+    Ok(())
+}
+
+/// Ports from `tests/docker/openssh/start.sh`, users from `scripts/test.sh`.
+#[tokio::test]
+#[ignore = "needs compose.test.yaml"]
+async fn logs_in_with_key_password_or_both() -> Result<()> {
+    // What the server wants, and whether a key, a password and both are enough.
+    let servers = [
+        ("key", "sftp-openssh:22", "proxytest", [true, false, true]),
+        (
+            "password",
+            "sftp-openssh:2211",
+            "proxytest",
+            [false, true, true],
+        ),
+        (
+            "key, then password",
+            "sftp-openssh:2212",
+            "proxytest",
+            [false, false, true],
+        ),
+        (
+            "password, then key",
+            "sftp-openssh:2213",
+            "proxytest",
+            [false, false, true],
+        ),
+        (
+            "dialog",
+            "sftp-openssh:2214",
+            "proxytest",
+            [false, true, true],
+        ),
+        (
+            "key, then dialog",
+            "sftp-openssh:2215",
+            "proxytest",
+            [false, false, true],
+        ),
+        (
+            "SFTPGo, password",
+            "sftp-sftpgo:2022",
+            "password",
+            [false, true, true],
+        ),
+        (
+            "SFTPGo, both",
+            "sftp-sftpgo:2022",
+            "both",
+            [false, false, true],
+        ),
+    ];
+    for (index, (name, server, user, expected)) in servers.into_iter().enumerate() {
+        let link = Link::new(21040 + index as u16, server).await?;
+        for (key, password, expected) in [
+            (true, None, expected[0]),
+            (false, Some("sftp password 100%"), expected[1]),
+            (true, Some("sftp password 100%"), expected[2]),
+            (false, Some("wrong"), false),
+        ] {
+            let mut config = link.config()?;
+            config.user = user.into();
+            config.password = password.map(Password::from);
+            if !key {
+                config.key_file = None;
+            }
+            let case = format!("{name}: key {key}, password {password:?}");
+            match Client::connect(&config).await {
+                Ok(client) if expected => {
+                    client.size(".").await?;
+                }
+                Ok(_) => bail!("{case}: must fail"),
+                Err(Error::Login { reason }) if !expected => println!("{case}: {reason}"),
+                Err(err) => return Err(err).context(case),
+            }
+        }
     }
     Ok(())
 }

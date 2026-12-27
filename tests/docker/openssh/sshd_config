@@ -5,6 +5,8 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 AllowUsers proxytest
 UseDNS no
+# The tests fail to log in on purpose.
+PerSourcePenalties no
 Subsystem sftp internal-sftp
 ChrootDirectory /srv/sftp
 ForceCommand internal-sftp -d /data

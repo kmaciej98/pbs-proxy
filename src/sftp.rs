@@ -19,11 +19,13 @@ use std::time::Duration;
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 use russh::ChannelMsg;
-use russh::client::{self, Handle};
+use russh::client::{self, AuthResult, Handle, KeyboardInteractiveAuthResponse, Prompt};
 use russh::kex;
 use russh::keys::{
-    Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, load_secret_key,
+    Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
+    load_secret_key,
 };
+use russh::{MethodKind, MethodSet};
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::extensions;
@@ -31,6 +33,8 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tracing::{debug, warn};
+
+use crate::password::Password;
 
 /// Payload of one read or write request. SFTP v3 servers must accept packets of
 /// 34000 bytes, so this works everywhere.
@@ -60,7 +64,9 @@ pub struct Config {
     pub host: String,
     pub port: u16,
     pub user: String,
-    pub key_file: PathBuf,
+    /// The server may want a key, a password or both.
+    pub key_file: Option<PathBuf>,
+    pub password: Option<Password>,
     /// Accepted host keys. Any other key is refused.
     pub host_keys: Vec<PublicKey>,
     /// Limit for the whole connection setup, including login.
@@ -86,8 +92,8 @@ pub enum Error {
     NoHostKey,
     #[error("the SFTP server presented an unexpected host key")]
     HostKey,
-    #[error("the SFTP server rejected the SSH key")]
-    Login,
+    #[error("the SFTP server refused the login: {reason}")]
+    Login { reason: String },
     #[error("the SSH server does not offer SFTP")]
     NoSftp,
     #[error("SFTP {op}: connection lost")]
@@ -181,7 +187,10 @@ impl Client {
         if config.host_keys.is_empty() {
             return Err(Error::NoHostKey);
         }
-        let key = Arc::new(load_secret_key(&config.key_file, None)?);
+        let key = match &config.key_file {
+            Some(path) => Some(load_secret_key(path, None)?),
+            None => None,
+        };
 
         let tcp = TcpStream::connect((config.host.as_str(), config.port)).await?;
         tcp.set_nodelay(true)?;
@@ -204,19 +213,7 @@ impl Client {
                 false => Error::Ssh(err),
             })?;
 
-        let hash = match key.algorithm() {
-            Algorithm::Rsa { .. } => ssh
-                .best_supported_rsa_hash()
-                .await?
-                .unwrap_or(Some(HashAlg::Sha256)),
-            _ => None,
-        };
-        let login = ssh
-            .authenticate_publickey(&config.user, PrivateKeyWithHashAlg::new(key, hash))
-            .await?;
-        if !login.success() {
-            return Err(Error::Login);
-        }
+        log_in(&mut ssh, config, key).await?;
 
         let mut channel = ssh.channel_open_session().await?;
         channel.request_subsystem(true, "sftp").await?;
@@ -563,6 +560,128 @@ impl client::Handler for HostKeyCheck {
             self.refused.store(true, Ordering::SeqCst);
         }
         Ok(known)
+    }
+}
+
+/// Does what the server asks for, in its order. It may want several steps.
+async fn log_in(
+    ssh: &mut Handle<HostKeyCheck>,
+    config: &Config,
+    mut key: Option<PrivateKey>,
+) -> Result<()> {
+    let user = &config.user;
+    let mut password = config.password.as_ref();
+    let mut refused = Vec::new();
+    // The usual way to ask what the server accepts.
+    let mut answer = ssh.authenticate_none(user).await?;
+    loop {
+        let AuthResult::Failure {
+            remaining_methods, ..
+        } = &answer
+        else {
+            return Ok(());
+        };
+        let wants = |method| remaining_methods.contains(&method);
+        if remaining_methods.is_empty() && ssh.is_closed() {
+            return Err(match refused.last() {
+                Some(name) => Error::Login {
+                    reason: format!("the connection was closed after the {name}"),
+                },
+                None => Error::Disconnected { op: "login" },
+            });
+        }
+
+        // Nothing is tried twice, because servers block clients that fail often.
+        let (name, next) = if wants(MethodKind::PublicKey)
+            && let Some(key) = key.take()
+        {
+            let hash = match key.algorithm() {
+                Algorithm::Rsa { .. } => ssh
+                    .best_supported_rsa_hash()
+                    .await?
+                    .unwrap_or(Some(HashAlg::Sha256)),
+                _ => None,
+            };
+            let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+            ("key", ssh.authenticate_publickey(user, key).await?)
+        } else if wants(MethodKind::Password)
+            && let Some(password) = password.take()
+        {
+            let password = password.as_str();
+            ("password", ssh.authenticate_password(user, password).await?)
+        } else if wants(MethodKind::KeyboardInteractive)
+            && let Some(password) = password.take()
+        {
+            ("password", answer_prompts(ssh, user, password).await?)
+        } else {
+            return Err(Error::Login {
+                reason: refusal(&refused, remaining_methods),
+            });
+        };
+        if let AuthResult::Failure {
+            partial_success: false,
+            ..
+        } = next
+        {
+            refused.push(name);
+        }
+        answer = next;
+    }
+}
+
+/// Some servers ask for the password in a dialog. Everything else that needs
+/// a person, such as a one-time code, is not possible.
+async fn answer_prompts(
+    ssh: &mut Handle<HostKeyCheck>,
+    user: &str,
+    password: &Password,
+) -> Result<AuthResult> {
+    let mut password = Some(password);
+    let mut answer = ssh
+        .authenticate_keyboard_interactive_start(user, None)
+        .await?;
+    loop {
+        let responses = match answer {
+            KeyboardInteractiveAuthResponse::Success => return Ok(AuthResult::Success),
+            KeyboardInteractiveAuthResponse::Failure {
+                remaining_methods,
+                partial_success,
+            } => {
+                return Ok(AuthResult::Failure {
+                    remaining_methods,
+                    partial_success,
+                });
+            }
+            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => match &prompts[..] {
+                [] => Vec::new(),
+                [Prompt { echo: false, .. }] if let Some(password) = password.take() => {
+                    vec![password.as_str().to_string()]
+                }
+                _ => {
+                    return Err(Error::Login {
+                        reason: "the server asks for more than a password".into(),
+                    });
+                }
+            },
+        };
+        answer = ssh
+            .authenticate_keyboard_interactive_respond(responses)
+            .await?;
+    }
+}
+
+fn refusal(refused: &[&str], remaining: &MethodSet) -> String {
+    let wanted: Vec<_> = remaining.iter().map(<&str>::from).collect();
+    let wanted = match wanted.is_empty() {
+        true => "nothing else".into(),
+        false => wanted.join(", "),
+    };
+    match refused.is_empty() {
+        true => format!("the server wants {wanted}, which is not configured"),
+        false => format!(
+            "{} not accepted; the server offers {wanted}",
+            refused.join(" and ")
+        ),
     }
 }
 

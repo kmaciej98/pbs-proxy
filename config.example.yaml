@@ -25,12 +25,17 @@ sftp:
   host: sftp.example.com
   port: 22
   user: backup
+  # How to log in: with a key, a password, or both if the server wants that.
+  # Leave out what it does not need.
+  #
   # Private SSH key without a passphrase. This is the file `secrets/ssh_key` next
   # to compose.yaml, as the container sees it. To create it:
   #   mkdir -p secrets
   #   ssh-keygen -t ed25519 -N "" -C pbs-proxy -f secrets/ssh_key
   # Then add the content of `secrets/ssh_key.pub` to the SFTP account.
   key_file: /run/secrets/ssh_key
+  # Password of the SFTP account, written like the one above.
+  # password: ''
   # From `ssh-keyscan -p 22 sftp.example.com`, without the host name. Compare
   # the fingerprint with the one published by your provider. May be a list.
   host_key: ssh-ed25519 AAAA...

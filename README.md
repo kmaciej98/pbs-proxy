@@ -40,11 +40,12 @@ backups on an SFTP server. It is an unofficial project, see [Licence](#licence).
 
 - Proxmox VE 9
 - A machine with Docker and the Compose plugin (`linux/amd64`, 256 MB of memory)
-- An SFTP account that accepts an SSH key
+- An SFTP account with an SSH key, a password, or both
 
 ## Install
 
-1. Get the two files and create an SSH key.
+1. Get the two files and create an SSH key. If the SFTP server only takes a
+   password, leave out the last two commands.
 
    ```bash
    mkdir pbs-proxy && cd pbs-proxy
@@ -55,8 +56,9 @@ backups on an SFTP server. It is an unofficial project, see [Licence](#licence).
    cat secrets/ssh_key.pub
    ```
 
-2. Add the public key to the SFTP account and fill in `config.yaml`. Choose a long
-   password; Proxmox VE uses it to log in to the proxy. The host key is mandatory;
+2. Add the public key to the SFTP account and fill in `config.yaml`. Under `login`,
+   choose a long password; Proxmox VE uses it to log in to the proxy. Under `sftp`,
+   enter the key, the password of the account, or both. The host key is mandatory;
    compare it with what your provider publishes.
 
    Then protect both. The container runs as user 65532, which must be able to read

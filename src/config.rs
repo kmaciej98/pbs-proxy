@@ -2,7 +2,6 @@
 
 //! Configuration from a YAML file, overridden by environment variables.
 
-use std::fmt;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -10,10 +9,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use russh::keys::PublicKey;
-use serde::{Deserialize, Deserializer, de};
+use serde::{Deserialize, de};
 use serde_json::{Map, Value};
 
 use crate::format::MAX_ENCODED_SIZE;
+use crate::password::Password;
 use crate::sftp;
 use crate::snapshot::is_safe_name;
 
@@ -52,32 +52,6 @@ pub struct Login {
     pub password: Password,
 }
 
-/// Never shown, not even in errors and debug output.
-#[derive(Clone)]
-pub struct Password(String);
-
-impl Password {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Password {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("(hidden)")
-    }
-}
-
-impl<'de> Deserialize<'de> for Password {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match Value::deserialize(deserializer)? {
-            Value::String(text) => Ok(Self(text)),
-            // Without quotes, 0123 would silently become another password.
-            _ => Err(de::Error::custom("login.password must be in quotes")),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sftp {
@@ -85,7 +59,9 @@ pub struct Sftp {
     #[serde(default = "default_ssh_port")]
     pub port: u16,
     pub user: String,
-    pub key_file: PathBuf,
+    /// The server may want a key, a password or both.
+    pub key_file: Option<PathBuf>,
+    pub password: Option<Password>,
     /// Accepted host keys, as printed by `ssh-keyscan` without the host name.
     pub host_key: OneOrMany,
     /// Directory of the repository, relative to the login directory or absolute.
@@ -191,6 +167,14 @@ impl Config {
             self.sftp.connect_timeout_secs > 0 && self.sftp.request_timeout_secs > 0,
             "SFTP timeouts must not be zero"
         );
+        ensure!(
+            self.sftp.key_file.is_some() || self.sftp.password.is_some(),
+            "set sftp.key_file, sftp.password or both"
+        );
+        ensure!(
+            (self.sftp.password.as_ref()).is_none_or(|password| !password.as_str().is_empty()),
+            "sftp.password is empty"
+        );
         let path = self.sftp.path.trim_end_matches('/');
         ensure!(
             !path.is_empty() && !path.split('/').any(|part| part == ".."),
@@ -219,13 +203,16 @@ impl Sftp {
             })
             .collect::<Result<Vec<_>>>()?;
         ensure!(!host_keys.is_empty(), "sftp.host_key is empty");
-        russh::keys::load_secret_key(&self.key_file, None)
-            .with_context(|| format!("reading the SSH key {:?}", self.key_file))?;
+        if let Some(path) = &self.key_file {
+            russh::keys::load_secret_key(path, None)
+                .with_context(|| format!("reading the SSH key {path:?} (sftp.key_file)"))?;
+        }
         Ok(sftp::Config {
             host: self.host.clone(),
             port: self.port,
             user: self.user.clone(),
             key_file: self.key_file.clone(),
+            password: self.password.clone(),
             host_keys,
             connect_timeout: Duration::from_secs(self.connect_timeout_secs),
             request_timeout: Duration::from_secs(self.request_timeout_secs),
@@ -242,10 +229,10 @@ fn parse<T: de::DeserializeOwned>(text: &str) -> Result<T, serde_saphyr::Error> 
 }
 
 /// Sets `SECTION__KEY`. Numbers and so on are written as in the file, anything
-/// that is not valid there is taken as text. The password is always text.
+/// that is not valid there is taken as text. Passwords are always text.
 fn set(settings: &mut Map<String, Value>, key: &str, value: &str) -> Result<()> {
     let key = key.to_ascii_lowercase();
-    let is_password = key == "login__password";
+    let is_password = key.ends_with("__password");
     let (section, name) = match key.split_once("__") {
         Some((section, name)) => {
             let section = settings
@@ -299,6 +286,8 @@ mod tests {
         assert_eq!(config.sftp.connections, 4);
         assert_eq!(config.login.password.as_str(), "0123 #x: '");
         assert!(!config.require_encryption);
+        let config = load(&[("PBS_PROXY_SFTP__PASSWORD", "0123")]).unwrap();
+        assert_eq!(config.sftp.password.unwrap().as_str(), "0123");
         assert!(load(&[]).unwrap().require_encryption);
     }
 
@@ -309,6 +298,7 @@ mod tests {
             ("PBS_PROXY_DATASTORE", "../x"),
             ("PBS_PROXY_LOGIN__USER", "backup"),
             ("PBS_PROXY_LOGIN__PASSWORD", ""),
+            ("PBS_PROXY_SFTP__PASSWORD", ""),
             ("PBS_PROXY_SFTP__CONNECTIONS", "0"),
             ("PBS_PROXY_SFTP__PATH", "a/../b"),
             ("PBS_PROXY_SFTP__PATH", "/"),
@@ -364,7 +354,7 @@ mod tests {
         // The password has to be chosen.
         let error = load(example, &[]).unwrap_err().to_string();
         assert!(error.contains("login.password is not set"), "{error}");
-        let example = &example.replace("password: ''", "password: 'secret'");
+        let example = &example.replace("\n  password: ''", "\n  password: 'secret'");
         let config = load(example, &[]).unwrap();
         assert_eq!(config.login.password.as_str(), "secret");
         assert_eq!(config.login.user, "backup@pbs");
@@ -384,6 +374,16 @@ mod tests {
             assert!(all.contains(&comment), "{name}");
             all = all.replace(&comment, &comment[2..]);
         }
+        // A key, a password or both.
+        let key = "  key_file: /run/secrets/ssh_key\n";
+        assert!(example.contains(key) && example.contains("  # password: ''\n"));
+        let password = &example.replace("  # password: ''\n", "  password: 'x'\n");
+        let config = load(password, &[]).unwrap();
+        assert!(config.sftp.key_file.is_some() && config.sftp.password.is_some());
+        let config = load(&password.replace(key, ""), &[]).unwrap();
+        assert!(config.sftp.key_file.is_none() && config.sftp.password.is_some());
+        assert!(load(&example.replace(key, ""), &[]).is_err());
+
         let config = load(&all, &[("PBS_PROXY_SFTP__PORT", "23")]).unwrap();
         assert_eq!(config.capacity_bytes(), Some(1_000_000_000_000));
         assert_eq!(config.sftp.request_timeout_secs, 30);

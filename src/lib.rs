@@ -17,6 +17,7 @@ pub mod format;
 pub mod http;
 pub mod index;
 pub mod local;
+pub mod password;
 pub mod pool;
 pub mod prune;
 pub mod reader;
