@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::format::MAX_ENCODED_SIZE;
 use crate::password::Password;
+use crate::schedule::{self, Schedule};
 use crate::sftp;
 use crate::snapshot::is_safe_name;
 
@@ -40,6 +41,9 @@ pub struct Config {
     pub chunk_memory_mib: u32,
     /// Capacity in GB to report instead of what the SFTP server says.
     pub capacity: Option<u32>,
+    /// When to free the space of deleted backups, `None` for never.
+    #[serde(default = "default_gc", deserialize_with = "schedule::deserialize")]
+    pub gc: Option<Schedule>,
     pub login: Login,
     pub sftp: Sftp,
 }
@@ -96,6 +100,9 @@ fn default_datastore() -> String {
 }
 fn default_true() -> bool {
     true
+}
+fn default_gc() -> Option<Schedule> {
+    Some(Schedule::parse("daily 05:00").expect("valid"))
 }
 fn default_chunk_memory() -> u32 {
     64
@@ -296,6 +303,17 @@ mod tests {
         let config = load(&[("PBS_PROXY_SFTP__PASSWORD", "0123")]).unwrap();
         assert_eq!(config.sftp.password.unwrap().as_str(), "0123");
         assert!(load(&[]).unwrap().require_encryption);
+        // Without the setting, space is still freed.
+        let daily = Schedule::parse("daily 05:00").ok();
+        assert_eq!(load(&[]).unwrap().gc, daily);
+        for (text, expected) in [
+            ("sun 23:30", Schedule::parse("sun 23:30").ok()),
+            ("off", None),
+            ("false", None),
+        ] {
+            let config = load(&[("PBS_PROXY_GC", text)]).unwrap();
+            assert_eq!(config.gc, expected, "{text}");
+        }
     }
 
     #[test]
@@ -312,6 +330,9 @@ mod tests {
             ("PBS_PROXY_CHUNK_MEMORY_MIB", "16"),
             ("PBS_PROXY_CAPACITY", "0"),
             ("PBS_PROXY_CAPACITY", "1 TB"),
+            ("PBS_PROXY_GC", "daily"),
+            ("PBS_PROXY_GC", "true"),
+            ("PBS_PROXY_GC", ""),
         ] {
             assert!(load(&[(name, value)]).is_err(), "{name}={value}");
         }
@@ -370,6 +391,7 @@ mod tests {
         assert_eq!(config.sftp.host, "sftp.example.com");
         assert!(matches!(&config.sftp.host_key, OneOrMany::One(key) if key.starts_with("ssh-")));
         assert_eq!(config.capacity_bytes(), None);
+        assert_eq!(config.gc, default_gc());
 
         // The settings that are commented out are valid, too.
         let mut all = example.clone();

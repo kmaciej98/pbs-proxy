@@ -138,21 +138,28 @@ next to `compose.yaml`; the default is UTC. Protected backups and those being
 restored are never deleted.
 
 Deleting a backup does not free any space at once, because other backups may use
-the same chunks.
+the same chunks. The next `gc` does.
 
 ### Freeing space
+
+Every day at 05:00 the proxy deletes what no backup needs any more. Change the time
+with `gc` in `config.yaml`, for example `sun 05:00`, or turn it off with `off`. The
+time zone is the same as for retention. A backup always goes first: `gc` waits for it
+and tries again every half an hour. The log shows the next time and the result:
+
+```bash
+docker compose logs
+```
+
+It reads the indexes of all backups from the SFTP server. If a single one cannot be
+read, it deletes nothing. Chunks younger than 24 hours always stay.
+
+You can also start it by hand. The first command only shows how much it would delete:
 
 ```bash
 docker compose exec pbs-proxy pbs-proxy gc
 docker compose exec pbs-proxy pbs-proxy gc --delete
 ```
-
-The first command only shows how much no backup needs any more, the second one
-deletes it. It reads the indexes of all backups from the SFTP server. If a single
-one cannot be read, it deletes nothing. Chunks younger than 24 hours always stay.
-
-Nothing does this by itself. To run it regularly, use cron on the Docker host at
-a time without backups, with `docker compose exec -T`.
 
 ### Checking the stored data
 
@@ -167,7 +174,7 @@ tell whether encrypted data was damaged by accident, so **restore a backup from
 time to time**. If chunks are missing or damaged, the next backup sends them again
 as long as the machine still has the same data. That also repairs older backups.
 
-`gc`, `check` and `reindex` fail if a backup is running. If one starts later, they
+If started by hand, `gc`, `check` and `reindex` fail if a backup is running. If one starts later, they
 stop and leave everything in order; just start them again. They also stop if you
 close them. Their exit code is not 0 if anything is wrong. `check --read-data`
 starts from the beginning each time, so with much data or a slow connection it may

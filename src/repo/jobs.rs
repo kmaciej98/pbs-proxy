@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Work on the whole repository, started by hand: `check`, `reindex` and `gc`.
+//! Work on the whole repository: `check`, `reindex` and `gc`. They are started by
+//! hand, `gc` also runs by itself.
 //!
 //! A job never runs along with a backup or a change to one, and there is only one
 //! at a time. It is the least important: as soon as a backup starts, it ends.
@@ -12,11 +13,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream};
+use jiff::Zoned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OwnedRwLockWriteGuard;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{self, UnboundedSender};
 use tracing::{debug, info, warn};
 
 use super::{
@@ -29,6 +31,7 @@ use crate::format::{
     PROTECTED_NAME, check_index, check_stored_chunk, index_chunks, is_index, parse_digest,
 };
 use crate::index::{Entry, Marker};
+use crate::schedule::Schedule;
 use crate::sftp::{self, Client};
 use crate::snapshot::{Group, Snapshot};
 
@@ -47,6 +50,12 @@ const DELETE_STEP: usize = 256;
 /// Chunks to read at once.
 const READS: usize = 4;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+/// How often to see whether it is time for `gc`. One long sleep would miss that
+/// the clock was set.
+const CLOCK_INTERVAL: Duration = Duration::from_secs(10);
+/// Pause before `gc` tries again after something got in its way. Backups of many
+/// machines come one after another, and each would have to stop it first.
+const GC_RETRY_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Problems with single chunks to show, there may be millions.
 const MAX_CHUNK_PROBLEMS: u64 = 20;
 
@@ -68,6 +77,15 @@ pub enum Message {
     Info(String),
     Problem(String),
     Done,
+}
+
+/// Nothing is wrong, the job just has to be started again.
+#[derive(Debug, thiserror::Error)]
+enum Interrupted {
+    #[error("a backup, a change to one or another command is running")]
+    Busy,
+    #[error("stopped by a new backup or a change to one, start it again later")]
+    Stopped,
 }
 
 struct Job<'a> {
@@ -125,6 +143,19 @@ impl Repo {
     /// Runs a job. It ends early if a backup starts or nobody listens to
     /// `output` any more.
     pub async fn run(&self, task: Task, owner: &str, output: UnboundedSender<Message>) {
+        let last = match self.try_run(task, owner, &output).await {
+            Ok(()) => Message::Done,
+            Err(err) => Message::Problem(format!("not completed: {err:#}")),
+        };
+        let _ = output.send(last);
+    }
+
+    async fn try_run(
+        &self,
+        task: Task,
+        owner: &str,
+        output: &UnboundedSender<Message>,
+    ) -> Result<()> {
         let name = match task {
             Task::Check { .. } => "check",
             Task::Reindex { .. } => "reindex",
@@ -136,9 +167,7 @@ impl Repo {
                 repo: self,
                 output: output.clone(),
                 shown: Mutex::new(Instant::now()),
-                _alone: alone.map_err(|_| {
-                    anyhow!("a backup, a change to one or another command is running")
-                })?,
+                _alone: alone.map_err(|_| Interrupted::Busy)?,
             };
             info!("{name} started");
             match task {
@@ -147,14 +176,51 @@ impl Repo {
                 Task::Gc { delete, min_age } => job.gc(delete, min_age).await,
             }
         };
-        let last = match result.await {
-            Ok(()) => Message::Done,
-            Err(err) => {
-                warn!("{name} not completed: {err:#}");
-                Message::Problem(format!("not completed: {err:#}"))
+        let result = result.await;
+        if let Err(err) = &result {
+            warn!("{name} not completed: {err:#}");
+        }
+        result
+    }
+
+    /// Runs `gc` at these times, forever.
+    pub async fn schedule_gc(&self, schedule: &Schedule) {
+        loop {
+            let next = schedule.next(&Zoned::now());
+            info!("next gc: {}", next.strftime("%Y-%m-%d %H:%M"));
+            while Zoned::now() < next {
+                tokio::time::sleep(CLOCK_INTERVAL).await;
             }
+            self.gc_when_possible(MIN_AGE, GC_RETRY_INTERVAL).await;
+        }
+    }
+
+    /// Runs `gc`. If a backup or an outage gets in the way, it is repeated after
+    /// each `pause` until it was completed. Other errors need someone to look
+    /// into them, so it gives up.
+    pub async fn gc_when_possible(&self, min_age: Duration, pause: Duration) {
+        let task = Task::Gc {
+            delete: true,
+            min_age,
         };
-        let _ = output.send(last);
+        loop {
+            if self.status() == Status::Online {
+                // Everything is in the log already, but a job stops if nobody listens.
+                let (output, _messages) = mpsc::unbounded_channel();
+                match self.try_run(task, "", &output).await {
+                    Err(err) if self.is_temporary(&err) => {}
+                    _ => return,
+                }
+            }
+            info!("gc tries again in {} minutes", pause.as_secs() / 60);
+            tokio::time::sleep(pause).await;
+        }
+    }
+
+    fn is_temporary(&self, err: &anyhow::Error) -> bool {
+        err.is::<Interrupted>()
+            || is_sftp_error(err, sftp::Error::is_outage)
+            || matches!(self.status(), Status::Offline(_))
     }
 }
 
@@ -165,7 +231,7 @@ impl Job<'_> {
         ensure!(!self.output.is_closed(), "interrupted");
         ensure!(
             self.repo.waiting.load(Ordering::SeqCst) == 0,
-            "stopped by a new backup or a change to one, start it again later"
+            Interrupted::Stopped
         );
         Ok(())
     }

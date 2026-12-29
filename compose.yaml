@@ -11,7 +11,7 @@ services:
       - ./config.yaml:/etc/pbs-proxy/config.yaml:ro
       - ./secrets:/run/secrets:ro
     environment:
-      # Decides when a day begins for the retention rules.
+      # Decides when a day begins for the retention rules, and when `gc` runs.
       TZ: ${TZ:-Etc/UTC}
     restart: unless-stopped
     read_only: true

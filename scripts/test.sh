@@ -41,6 +41,7 @@ JSON
     install -o 65532 -m 600 "$env/client_key" "$env/proxy_key"
     echo "test password 100%" > "$env/password"
     cat > "$env/proxy.yaml" <<YAML
+gc: off
 login:
   user: backup@pbs
   password: '$(cat "$env/password")'
