@@ -11,14 +11,17 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, ensure};
 use common::{LIMIT, Link, SERVERS, Setup, VARIANTS, chunk, chunk_path, error, names};
 use futures_util::future::join_all;
+use jiff::{ToSpan, ZonedDateTime};
 use pbs_proxy::format::{Digest, DynamicIndex, encode_blob, sha256};
 use pbs_proxy::index::{Entry, Index};
 use pbs_proxy::repo::{Change, Message, Repo, Status, Task};
+use pbs_proxy::schedule::Schedule;
 use pbs_proxy::sftp::{Client, Config};
 use pbs_proxy::snapshot::{Group, Snapshot};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 
 const CHECK: Task = Task::Check { read_data: false };
 const READ: Task = Task::Check { read_data: true };
@@ -609,5 +612,81 @@ async fn interrupted_deleting_leaves_no_wrong_entries() -> Result<()> {
     run_well(&repo, GC).await?;
     ensure!(count(&setup, &index, &contents).await? == 0);
     run_well(&repo, READ).await?;
+    Ok(())
+}
+
+/// Nobody is there to start the scheduled `gc` again.
+#[tokio::test]
+#[ignore = "needs compose.test.yaml"]
+async fn scheduled_gc_waits_for_backups() -> Result<()> {
+    let setup = Setup::new(22270, VARIANTS[0]).await?;
+    let (repo, index) = setup.open(setup.data.path())?;
+    let pause = Duration::from_millis(200);
+    backup(&repo, &index, "100", 1, &["a"]).await?;
+    let (upload, _) = repo.begin(&snapshot("100", 2)).await?;
+    let (orphan, data) = chunk(b"orphan");
+    repo.store_chunk(&orphan, &data).await?;
+
+    let running = async {
+        tokio::time::sleep(pause * 5).await;
+        let kept = has(&setup, &index, "orphan").await?;
+        repo.discard(&upload).await;
+        drop(upload);
+        anyhow::Ok(kept)
+    };
+    let gc = repo.gc_when_possible(Duration::ZERO, pause);
+    let (kept, ()) = timeout(LIMIT * 5, async { tokio::join!(running, gc) }).await?;
+    ensure!(kept?, "deleted during a backup");
+    ensure!(!has(&setup, &index, "orphan").await?);
+    ensure!(has(&setup, &index, "a").await?);
+
+    // An outage. Only the regular check notices that the server is back.
+    let marker = index.marker().await?;
+    setup.link.cut().await?;
+    let resume = async {
+        tokio::time::sleep(pause * 5).await;
+        let status = repo.status();
+        setup.link.resume().await?;
+        let _ = timeout(LIMIT, repo.monitor()).await;
+        anyhow::Ok(status)
+    };
+    let gc = repo.gc_when_possible(Duration::ZERO, pause);
+    let (status, ()) = timeout(LIMIT * 5, async { tokio::join!(resume, gc) }).await?;
+    ensure!(matches!(status?, Status::Offline(_)));
+    ensure!(index.marker().await? != marker);
+
+    // Waiting does not repair a damaged backup.
+    let path = format!("{}/{}/{INDEX_NAME}", setup.path, snapshot("100", 1));
+    setup.client().await?.remove(&path).await?;
+    let gc = repo.gc_when_possible(Duration::ZERO, pause);
+    timeout(LIMIT * 5, gc).await?;
+    ensure!(has(&setup, &index, "a").await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs compose.test.yaml"]
+async fn scheduled_gc_runs_on_time() -> Result<()> {
+    let setup = Setup::new(22280, VARIANTS[0]).await?;
+    let (repo, index) = setup.open(setup.data.path())?;
+    backup(&repo, &index, "100", 1, &["a"]).await?;
+    let before = index.marker().await?;
+
+    // The next full minute, unless that is about to begin.
+    let time = ZonedDateTime::now().checked_add(65.seconds())?;
+    let schedule = Schedule::parse(&time.strftime("daily %H:%M").to_string())?;
+    let done = async {
+        while index.marker().await? == before {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        anyhow::Ok(ZonedDateTime::now())
+    };
+    let done = tokio::select! {
+        done = timeout(Duration::from_secs(100), done) => done??,
+        () = repo.schedule_gc(&schedule) => unreachable!("it never ends"),
+    };
+    ensure!(done >= schedule.next(&time.checked_sub(65.seconds())?));
+    // Too new to be deleted, needed or not.
+    ensure!(has(&setup, &index, "a").await?);
     Ok(())
 }

@@ -14,6 +14,11 @@ require_encryption: true
 # or if you have a quota. 1000 is 1 TB.
 # capacity: 1000
 
+# When to free the space of deleted backups: "daily 14:00", "sun 14:00",
+# "mon,thu 14:00" or "off". The time zone is TZ in the file `.env`. It waits for
+# running backups, and a new one stops it. Then it tries again after half an hour.
+gc: daily 14:00
+
 login:
   # A user name, or an API token such as "backup@pbs!pve".
   user: backup@pbs

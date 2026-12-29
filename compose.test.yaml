@@ -80,6 +80,7 @@ services:
       <<: *proxy-env
       PBS_PROXY_SFTP__PORT: "23001"
       PBS_PROXY_SFTP__PATH: small/pbs-proxy
+      PBS_PROXY_GC: sun 03:33
 
   pbs-client:
     build: tests/docker/pbs-client

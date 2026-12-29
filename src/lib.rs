@@ -22,6 +22,7 @@ pub mod pool;
 pub mod prune;
 pub mod reader;
 pub mod repo;
+pub mod schedule;
 pub mod server;
 pub mod session;
 pub mod sftp;

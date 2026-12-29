@@ -146,9 +146,9 @@ async fn serve(config: Config) -> Result<()> {
     info!("certificate fingerprint {}", identity.fingerprint());
     let zone = jiff::tz::TimeZone::system();
     match zone.is_unknown() {
-        true => info!("time zone for retention: UTC, because TZ is not set or not known"),
+        true => info!("time zone: UTC, because TZ is not set or not known"),
         false => info!(
-            "time zone for retention: {}",
+            "time zone: {}",
             zone.iana_name().unwrap_or("the rule in TZ")
         ),
     }
@@ -160,11 +160,25 @@ async fn serve(config: Config) -> Result<()> {
         let app = app.clone();
         service_fn(move |req| app.clone().handle(req))
     };
+    // On its own, so that it does not hold up the others.
+    let gc = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            match config.gc {
+                Some(schedule) => app.repo.schedule_gc(&schedule).await,
+                None => {
+                    info!("gc is off, space is only freed by hand");
+                    std::future::pending().await
+                }
+            }
+        })
+    };
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {
         () = server::serve(listener, identity.acceptor()?, service) => {}
         () = app.repo.monitor() => {}
+        result = gc => result.context("scheduled gc")?,
         _ = terminate.recv() => info!("stopping"),
         _ = interrupt.recv() => info!("stopping"),
     }
