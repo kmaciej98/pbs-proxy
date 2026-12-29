@@ -102,7 +102,7 @@ fn default_true() -> bool {
     true
 }
 fn default_gc() -> Option<Schedule> {
-    Some(Schedule::parse("daily 05:00").expect("valid"))
+    Some(Schedule::parse("daily 14:00").expect("valid"))
 }
 fn default_chunk_memory() -> u32 {
     64
@@ -304,7 +304,7 @@ mod tests {
         assert_eq!(config.sftp.password.unwrap().as_str(), "0123");
         assert!(load(&[]).unwrap().require_encryption);
         // Without the setting, space is still freed.
-        let daily = Schedule::parse("daily 05:00").ok();
+        let daily = Schedule::parse("daily 14:00").ok();
         assert_eq!(load(&[]).unwrap().gc, daily);
         for (text, expected) in [
             ("sun 23:30", Schedule::parse("sun 23:30").ok()),

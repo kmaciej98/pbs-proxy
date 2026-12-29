@@ -142,14 +142,14 @@ the same chunks. The next `gc` does.
 
 ### Freeing space
 
-Every day at 05:00 the proxy deletes what no backup needs any more. Change the time
-with `gc` in `config.yaml`, for example `sun 05:00` or `mon,thu 05:00`, or turn it
+Every day at 14:00 the proxy deletes what no backup needs any more. Change the time
+with `gc` in `config.yaml`, for example `sun 14:00` or `mon,thu 14:00`, or turn it
 off with `off`. The time zone is the same as for retention.
 
-Choose a time without backups. A backup always goes first: if one is running or
-starts meanwhile, or the SFTP server is away, `gc` tries again every half an hour.
-If the proxy is restarted meanwhile, it waits for the next regular time. The log
-shows that time and the result:
+Choose a time without backups, which mostly run at night. A backup always goes
+first: if one is running or starts meanwhile, or the SFTP server is away, `gc` tries
+again every half an hour. If the proxy is restarted meanwhile, it waits for the next
+regular time. The log shows that time and the result:
 
 ```bash
 docker compose logs

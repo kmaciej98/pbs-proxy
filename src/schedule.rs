@@ -26,10 +26,10 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    /// Reads `daily 05:00`, `sun 05:00` or `mon,thu 05:00`.
+    /// Reads `daily 14:00`, `sun 14:00` or `mon,thu 14:00`.
     pub fn parse(text: &str) -> Result<Self> {
         Self::try_parse(text).with_context(|| {
-            format!("{text:?} is not a time such as \"daily 05:00\" or \"mon,thu 05:00\"")
+            format!("{text:?} is not a time such as \"daily 14:00\" or \"mon,thu 14:00\"")
         })
     }
 
@@ -80,7 +80,7 @@ pub fn deserialize<'de, D: Deserializer<'de>>(
             .map(Some)
             .map_err(|err| de::Error::custom(format!("{err:#}"))),
         _ => Err(de::Error::custom(
-            "expected a time such as \"daily 05:00\", or \"off\"",
+            "expected a time such as \"daily 14:00\", or \"off\"",
         )),
     }
 }
