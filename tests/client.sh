@@ -191,6 +191,7 @@ wait_online
 backup 100
 restore "$(snapshots 100)"
 $compose logs proxy-sftpgo | grep "time zone: Europe/Berlin" || fail "time zone not known"
+$compose logs proxy-small | grep "next gc: .* 03:33 UTC" || fail "gc is not scheduled"
 echo "-- the same data again"
 backup 100
 [ "$(count 100)" = 2 ] || fail "second backup is missing"

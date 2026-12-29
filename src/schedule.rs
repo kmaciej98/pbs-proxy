@@ -47,6 +47,8 @@ impl Schedule {
         };
         let (hour, minute) = time.trim().split_once(':').context("no minutes")?;
         ensure!(minute.len() == 2, "minutes need two digits");
+        let is_number = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
+        ensure!(is_number(hour) && is_number(minute), "not a number");
         let time = Time::new(hour.parse()?, minute.parse()?, 0, 0)?;
         Ok(Self { days, time })
     }
@@ -132,6 +134,8 @@ mod tests {
             "daily 5",
             "daily 05:0",
             "daily 24:00",
+            "daily +5:00",
+            "daily 05:+5",
             "daily 05:60",
             "daily 05:00:00",
             "monday 05:00",

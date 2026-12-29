@@ -143,9 +143,13 @@ the same chunks. The next `gc` does.
 ### Freeing space
 
 Every day at 05:00 the proxy deletes what no backup needs any more. Change the time
-with `gc` in `config.yaml`, for example `sun 05:00`, or turn it off with `off`. The
-time zone is the same as for retention. A backup always goes first: `gc` waits for it
-and tries again every half an hour. The log shows the next time and the result:
+with `gc` in `config.yaml`, for example `sun 05:00` or `mon,thu 05:00`, or turn it
+off with `off`. The time zone is the same as for retention.
+
+Choose a time without backups. A backup always goes first: if one is running or
+starts meanwhile, or the SFTP server is away, `gc` tries again every half an hour.
+If the proxy is restarted meanwhile, it waits for the next regular time. The log
+shows that time and the result:
 
 ```bash
 docker compose logs
@@ -174,9 +178,9 @@ tell whether encrypted data was damaged by accident, so **restore a backup from
 time to time**. If chunks are missing or damaged, the next backup sends them again
 as long as the machine still has the same data. That also repairs older backups.
 
-If started by hand, `gc`, `check` and `reindex` fail if a backup is running. If one starts later, they
-stop and leave everything in order; just start them again. They also stop if you
-close them. Their exit code is not 0 if anything is wrong. `check --read-data`
+If started by hand, `gc`, `check` and `reindex` fail while a backup or the regular
+`gc` is running. If a backup starts later, they stop and leave everything in order;
+just start them again. They also stop if you close them. Their exit code is not 0 if anything is wrong. `check --read-data`
 starts from the beginning each time, so with much data or a slow connection it may
 never get to the end between two backups.
 

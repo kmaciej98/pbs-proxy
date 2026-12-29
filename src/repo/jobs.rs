@@ -84,7 +84,7 @@ pub enum Message {
 enum Interrupted {
     #[error("a backup, a change to one or another command is running")]
     Busy,
-    #[error("stopped by a new backup or a change to one, start it again later")]
+    #[error("stopped by a new backup or a change to one")]
     Stopped,
 }
 
@@ -177,8 +177,10 @@ impl Repo {
             }
         };
         let result = result.await;
-        if let Err(err) = &result {
-            warn!("{name} not completed: {err:#}");
+        match &result {
+            Err(err) if err.is::<Interrupted>() => info!("{name} not completed: {err}"),
+            Err(err) => warn!("{name} not completed: {err:#}"),
+            Ok(()) => {}
         }
         result
     }
@@ -187,7 +189,7 @@ impl Repo {
     pub async fn schedule_gc(&self, schedule: &Schedule) {
         loop {
             let next = schedule.next(&ZonedDateTime::now());
-            info!("next gc: {}", next.strftime("%Y-%m-%d %H:%M"));
+            info!("next gc: {}", next.strftime("%Y-%m-%d %H:%M %Z"));
             while ZonedDateTime::now() < next {
                 tokio::time::sleep(CLOCK_INTERVAL).await;
             }
@@ -204,12 +206,22 @@ impl Repo {
             min_age,
         };
         loop {
-            if self.status() == Status::Online {
-                // Everything is in the log already, but a job stops if nobody listens.
-                let (output, _messages) = mpsc::unbounded_channel();
-                match self.try_run(task, "", &output).await {
-                    Err(err) if self.is_temporary(&err) => {}
-                    _ => return,
+            match self.status() {
+                Status::Online => {
+                    // Everything is in the log already, but a job stops if nobody listens.
+                    let (output, _messages) = mpsc::unbounded_channel();
+                    match self.try_run(task, "", &output).await {
+                        Err(err) if self.is_temporary(&err) => {}
+                        _ => return,
+                    }
+                }
+                Status::Starting => {}
+                Status::Offline(reason) => {
+                    info!("gc waits for the SFTP server: {reason}");
+                }
+                Status::Blocked(reason) => {
+                    warn!("gc not started: {reason}");
+                    return;
                 }
             }
             info!("gc tries again in {} minutes", pause.as_secs() / 60);
