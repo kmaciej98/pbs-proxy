@@ -34,8 +34,8 @@ backups on an SFTP server. It is an unofficial project, see [Licence](#licence).
   this proxy or with a real Proxmox Backup Server.
 
 > [!WARNING]
-> **No warranty.** The program is provided as is. The author accepts no liability for
-> any malfunction of it or for lost data. You use it at your own risk.
+> **No warranty.** The program is provided as is. I accept no liability for any
+> malfunction of it or for lost data. Use it at your own risk.
 
 > [!NOTE]
 > **How this project is made**
