@@ -35,10 +35,20 @@ use() {
     fingerprint=$($compose exec -T "proxy-$target" /usr/local/bin/pbs-proxy fingerprint)
 }
 
+# The time of a backup has no fractions, and each must be newer than the last one
+# of the same machine.
+wait_for_next_second() {
+    second=$(date +%s)
+    while [ "$(date +%s)" = "$second" ]; do
+        sleep 0.1
+    done
+}
+
 # backup <id> <client options>
 backup() {
     id=$1
     shift
+    wait_for_next_second
     client proxmox-backup-client backup "drive-scsi0.img:$image" "qemu-server.conf:/etc/hostname" \
         --backup-type vm --backup-id "$id" "$@"
 }
@@ -80,8 +90,11 @@ unsilence() {
     toxic toxic remove -n silent-down "$target"
 }
 
+# Time since the start of the machine. `date +%s%3N` of Ubuntu 26.04 drops leading
+# zeros of the fraction, so its clock seems to jump.
 now_ms() {
-    date +%s%3N
+    read -r uptime _ < /proc/uptime
+    echo "${uptime%.*}${uptime#*.}0"
 }
 
 # Fails if a command takes longer than a second.
@@ -122,6 +135,7 @@ data_size() {
 container() {
     id=$1
     shift
+    wait_for_next_second
     client proxmox-backup-client backup root.pxar:/tmp/root pct.conf:/etc/hostname \
         --backup-type ct --backup-id "$id" "$@"
 }
