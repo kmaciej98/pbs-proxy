@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, ensure};
 use common::{LIMIT, Link, SERVERS, Setup, VARIANTS, chunk, chunk_path, error, names};
 use futures_util::future::join_all;
-use jiff::{ToSpan, Zoned};
+use jiff::{ToSpan, ZonedDateTime};
 use pbs_proxy::format::{Digest, DynamicIndex, encode_blob, sha256};
 use pbs_proxy::index::{Entry, Index};
 use pbs_proxy::repo::{Change, Message, Repo, Status, Task};
@@ -673,13 +673,13 @@ async fn scheduled_gc_runs_on_time() -> Result<()> {
     let before = index.marker().await?;
 
     // The next full minute, unless that is about to begin.
-    let time = Zoned::now().checked_add(65.seconds())?;
+    let time = ZonedDateTime::now().checked_add(65.seconds())?;
     let schedule = Schedule::parse(&time.strftime("daily %H:%M").to_string())?;
     let done = async {
         while index.marker().await? == before {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        anyhow::Ok(Zoned::now())
+        anyhow::Ok(ZonedDateTime::now())
     };
     let done = tokio::select! {
         done = timeout(Duration::from_secs(100), done) => done??,

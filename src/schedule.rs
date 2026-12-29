@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result, ensure};
 use jiff::civil::{Time, Weekday};
-use jiff::{ToSpan, Zoned};
+use jiff::{ToSpan, ZonedDateTime};
 use serde::{Deserialize, Deserializer, de};
 use serde_json::Value;
 
@@ -53,13 +53,13 @@ impl Schedule {
 
     /// The first time after `now`, in the same time zone. If the clock skips it
     /// that day, it is an hour later.
-    pub fn next(&self, now: &Zoned) -> Zoned {
+    pub fn next(&self, now: &ZonedDateTime) -> ZonedDateTime {
         (0..=7)
             .filter_map(|days: i64| now.date().checked_add(days.days()).ok())
             .filter(|date| self.days.contains(&date.weekday()))
             .filter_map(|date| {
                 let time = date.to_datetime(self.time);
-                time.to_zoned(now.time_zone().clone()).ok()
+                time.to_zoned_datetime(now.time_zone().clone()).ok()
             })
             .find(|time| time > now)
             .expect("there is one within a week")
@@ -92,7 +92,8 @@ mod tests {
 
     fn next(schedule: &str, now: &str) -> String {
         let zone = TimeZone::get("Europe/Berlin").unwrap();
-        let now = now.parse::<DateTime>().unwrap().to_zoned(zone).unwrap();
+        let now: DateTime = now.parse().unwrap();
+        let now = now.to_zoned_datetime(zone).unwrap();
         let next = Schedule::parse(schedule).unwrap().next(&now);
         next.strftime("%a %Y-%m-%d %H:%M").to_string()
     }
@@ -106,7 +107,11 @@ mod tests {
             ("daily 0:30", "2026-12-31T12:00:00", "Fri 2027-01-01 00:30"),
             ("tue 05:00", "2026-12-29T04:00:00", "Tue 2026-12-29 05:00"),
             ("tue 05:00", "2026-12-29T06:00:00", "Tue 2027-01-05 05:00"),
-            ("sun,thu 23:59", "2026-12-29T06:00:00", "Thu 2026-12-31 23:59"),
+            (
+                "sun,thu 23:59",
+                "2026-12-29T06:00:00",
+                "Thu 2026-12-31 23:59",
+            ),
             // The clock goes from 02:00 to 03:00.
             ("daily 02:30", "2026-03-29T00:00:00", "Sun 2026-03-29 03:30"),
             ("daily 02:30", "2026-03-29T04:00:00", "Mon 2026-03-30 02:30"),

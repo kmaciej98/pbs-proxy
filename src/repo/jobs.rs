@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream};
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OwnedRwLockWriteGuard;
 use tokio::sync::mpsc::{self, UnboundedSender};
@@ -186,9 +186,9 @@ impl Repo {
     /// Runs `gc` at these times, forever.
     pub async fn schedule_gc(&self, schedule: &Schedule) {
         loop {
-            let next = schedule.next(&Zoned::now());
+            let next = schedule.next(&ZonedDateTime::now());
             info!("next gc: {}", next.strftime("%Y-%m-%d %H:%M"));
-            while Zoned::now() < next {
+            while ZonedDateTime::now() < next {
                 tokio::time::sleep(CLOCK_INTERVAL).await;
             }
             self.gc_when_possible(MIN_AGE, GC_RETRY_INTERVAL).await;
