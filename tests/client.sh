@@ -190,7 +190,7 @@ use sftpgo 'backup@pbs!test'
 wait_online
 backup 100
 restore "$(snapshots 100)"
-$compose logs proxy-sftpgo | grep "retention: Europe/Berlin" || fail "time zone not known"
+$compose logs proxy-sftpgo | grep "time zone: Europe/Berlin" || fail "time zone not known"
 echo "-- the same data again"
 backup 100
 [ "$(count 100)" = 2 ] || fail "second backup is missing"
