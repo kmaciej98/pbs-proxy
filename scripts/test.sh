@@ -73,7 +73,11 @@ docker build -t pbs-proxy --build-arg VERSION="${VERSION:-0.0.0}" .
 
 echo "== start test servers"
 $compose up -d --build sftp-openssh sftp-sftpgo toxiproxy
-sleep 3
+$compose run --rm rust timeout 60 bash -c '
+    for address in sftp-openssh/22 sftp-sftpgo/2022 toxiproxy/8474; do
+        until : 2>/dev/null > "/dev/tcp/$address"; do sleep 0.2; done
+    done
+'
 
 echo "== unit and integration tests"
 $compose run --rm rust cargo test --locked -- --include-ignored --show-output --test-threads=2

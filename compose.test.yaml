@@ -104,9 +104,13 @@ services:
     volumes:
       - ./.testenv:/testenv:ro
 
-  # Gets a copy of the stored data.
+  # Gets a copy of the stored data. Its full name goes into its certificate, which
+  # allows 64 characters. With the domain of the host it may be longer, and then the
+  # server does not start.
   pbs:
     build: tests/docker/pbs
+    hostname: pbs
+    dns_search: example.com
     profiles: [client]
     init: true
     tmpfs: [/run]
