@@ -106,6 +106,17 @@ quick() {
     [ "$elapsed" -lt 1000 ] || fail "too slow"
 }
 
+# After a restart. The SFTP server may still be away.
+wait_started() {
+    for _ in $(seq 60); do
+        if $compose exec -T "proxy-$target" pbs-proxy healthcheck >/dev/null 2>&1; then
+            return
+        fi
+        sleep 0.5
+    done
+    fail "the proxy did not start"
+}
+
 wait_online() {
     for _ in $(seq 30); do
         case $($compose exec -T "proxy-$target" /usr/local/bin/pbs-proxy healthcheck) in
@@ -265,7 +276,7 @@ restore "$(snapshots 103)" --keyfile "$key"
 echo "-- 4: the SFTP server is away from the start"
 toxic toggle openssh
 $compose restart proxy-openssh
-sleep 2
+wait_started
 quick client proxmox-backup-client snapshot list
 quick client proxmox-backup-client status
 [ "$(count 100)" = 1 ] || fail "the list is incomplete"
@@ -280,7 +291,7 @@ toxic toggle openssh
 wait_online
 silence
 $compose restart proxy-openssh
-sleep 1
+wait_started
 quick client proxmox-backup-client snapshot list
 start=$(now_ms)
 if backup 104 --keyfile "$key"; then
@@ -547,7 +558,7 @@ echo "-- 9: the proxy has lost its data directory"
 list=$(client proxmox-backup-client snapshot list --output-format json)
 $compose rm --stop --force --volumes proxy-openssh
 $compose up -d proxy-openssh
-sleep 2
+wait_started
 use openssh backup@pbs
 if backup 111 --keyfile "$key" > .testenv/output 2>&1; then
     fail "backup without an index"
@@ -573,8 +584,11 @@ for id in 102 103 104; do
 done
 proxy gc --delete
 $compose up -d pbs
-$compose exec -T pbs timeout 60 bash -c 'until : > /dev/tcp/127.0.0.1/8007; do sleep 1; done' \
-    2>/dev/null || fail "it did not start"
+if ! $compose exec -T pbs timeout 120 bash -c \
+    'until : 2>/dev/null > /dev/tcp/127.0.0.1/8007; do sleep 0.5; done'; then
+    $compose logs --no-log-prefix --tail 30 pbs >&2
+    fail "it did not start"
+fi
 $compose exec -T sftp-openssh tar -C /srv/sftp/data/pbs-proxy --exclude ./.proxy -cf - . |
     $compose exec -T pbs sh -ec '
         proxmox-backup-manager datastore create backup /datastore

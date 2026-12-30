@@ -11,4 +11,4 @@ RUN chmod 644 /usr/share/keyrings/proxmox.gpg \
     && apt-get install -y --no-install-recommends proxmox-backup-server \
     && rm -rf /var/lib/apt/lists/*
 COPY start.sh /start.sh
-CMD ["/bin/sh", "/start.sh"]
+CMD ["/bin/bash", "/start.sh"]
