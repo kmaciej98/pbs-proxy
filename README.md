@@ -33,8 +33,20 @@ backups on an SFTP server. It is an unofficial project, see [Licence](#licence).
 - The data on the SFTP server and your key are all that is needed to restore, with
   this proxy or with a real Proxmox Backup Server.
 
-> **No warranty.** The program is provided as is. The author accepts no liability for
-> any malfunction of it or for lost data. You use it at your own risk.
+> [!WARNING]
+> **No warranty.** The program is provided as is. I accept no liability for any
+> malfunction of it or for lost data. Use it at your own risk.
+
+> [!NOTE]
+> **How this project is made**
+>
+> I build this project together with Claude, an AI model. That does not mean it runs
+> on autopilot. I set the direction, choose the architecture and make the decisions,
+> and I question what Claude proposes until it makes sense to me. The result is
+> tested, and goes back to the drawing board if it does not work the way it should.
+>
+> If you prefer to stay away from software made like this, that is perfectly fine. I
+> would rather tell you now than have you find out later.
 
 ## Requirements
 
